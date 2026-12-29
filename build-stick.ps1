@@ -40,6 +40,22 @@
 #   with no UAC prompt. Needs admin; verify via ada-ovr.log. A plain Ada
 #   build offers this install at the end (one y + one UAC).
 #
+# Optional: -PayloadVariant NAME   swap the release GPU payload for a
+#   sha-pinned experimental asset from the v2.3.0-rc-ampere-diag release,
+#   staged under the loader's fixed name v67-<family>-four-plm.bin. A plain
+#   build ASKS instead - a numbered offer per the detected family (ga102:
+#   six/doors59, tu10x: doors328, ad102: feat-reconf; Enter = release
+#   default), so no flag is needed; -PayloadVariant skips the ask. A rebuild
+#   without choosing a variant restores the release payload - the maker
+#   re-stages it every run. ga102: six | doors59 (59-write all-gates fallback - the remedy
+#   when the loader logs "TPC-EDIT: CHECK FAILED preflight"); tu10x: doors328
+#   (aggressive all-gates, TU102/TU104/TU106 only - never combine with
+#   \tx-wdata-probe.txt); ad102: feat-reconf (dual-gate + empty
+#   \tx-ada-feat-only.txt marker - the #369 Ada TPC route). Custom payloads
+#   are not in the loader's pin list: expect a PROVENANCE MISMATCH warning at
+#   boot (the expected fnv1a32 is printed when documented) - the loader
+#   continues.
+#
 # Optional: -Label text   rename the built FAT32 volume (default NV-UNLOCK;
 #   '' skips the rename). Cosmetic only - the volume label is not part of any
 #   MOK hash; non-FAT32 roots are never touched.
@@ -75,6 +91,8 @@ param(
   [switch]$Check,
   [string]$Label     = 'NV-UNLOCK',
   [string]$Ssdiag    = '',
+  [ValidateSet('', 'six', 'doors59', 'doors328', 'feat-reconf')]
+  [string]$PayloadVariant = '',
   [switch]$TpcMapOnly,
   [switch]$AdaOvr,
   [switch]$AdaOvrStartup,
@@ -425,6 +443,137 @@ function Get-SsdiagBestEffort($dir) {
   }
 }
 
+# ---- payload variants (-PayloadVariant): sha-pinned experimental assets -------
+# The release payload is the default for every build. These swap in assets from
+# the v2.3.0-rc-ampere-diag diagnostic release (same repo, pinned tag), each
+# sha256-verified and cached like every other tool. The loader reads the fixed
+# name v67-<family>-four-plm.bin, so variants are staged under that name; a
+# rebuild without the flag restores the release payload.
+$PayloadVariantBase = 'https://github.com/physicsdolphin/nv-uefi-unlocker/releases/download/v2.3.0-rc-ampere-diag'
+$PayloadVariants = @{
+  ga102 = @{
+    'six' = @{
+      CacheName = 'v67-ga102-four-plm.six-diag.bin'
+      Url       = "$PayloadVariantBase/v67-ga102-four-plm.bin"
+      Sha       = 'D2A536B090BB07E1BE2E2825DD12E45DDC8DF88E8E557D7D3E0384D6C249FAB8'
+      Fnv       = ''
+      Marker    = ''
+      Short     = 'ampere-diag six-write - first-attempt gate opener'
+      Note      = 'ampere-diag six-write: opens FEAT/D0/D8/E0, probes 0x821058 + GPC0.TPC0 (field-proven on GA106; the GA102 operand chain is simulation-validated only)'
+    }
+    'doors59' = @{
+      CacheName = 'v67-ga102-pivot-doors59.bin'
+      Url       = "$PayloadVariantBase/v67-ga102-pivot-doors59.bin"
+      Sha       = 'EDE94C3573D9E951708A11208355052FE1ED94626C5717FB6D51E725AF5378BC'
+      Fnv       = '0x16c1113d'
+      Marker    = ''
+      Short     = '59-write brute-force all-gates fallback (the TPC-EDIT preflight-failure remedy)'
+      Note      = '59-write all-gates fallback - the documented remedy when the loader logs TPC-EDIT CHECK FAILED preflight (GA102 chain simulation-validated; grammar field-proven on GA106)'
+    }
+  }
+  tu10x = @{
+    'doors328' = @{
+      CacheName = 'v67-tu10x-pivot-doors328.bin'
+      Url       = "$PayloadVariantBase/v67-tu10x-pivot-doors328.bin"
+      Sha       = 'BAE6CC2D9493620A3D424D23691090B8DAC920EDD2775A3F70FD8195AA6C9540'
+      Fnv       = '0xd9e4cca8'
+      Marker    = ''
+      Short     = '328-write aggressive all-gates (TU102/TU104/TU106 only)'
+      Note      = '328-write aggressive all-gates (TU102/TU104/TU106 only, not TU11x; never combine with \tx-wdata-probe.txt)'
+    }
+  }
+  ad102 = @{
+    'feat-reconf' = @{
+      CacheName = 'v67-ad102-feat-reconf-open.bin'
+      Url       = "$PayloadVariantBase/v67-ad102-feat-reconf-open.bin"
+      Sha       = '70CCC1CEE0AB39667B08C031C1AE72F3847B74039DE277D13FCFB7BBF6241560'
+      Fnv       = ''
+      Marker    = 'tx-ada-feat-only.txt'
+      MarkerNote = 'keeps the gate open through handoff; pair with -AdaOvr/-AdaOvrStartup'
+      Short     = 'dual-gate payload + marker - the #369 Ada TPC route'
+      Note      = 'dual-gate SS+OVR payload - the #369 Ada TPC route (empty marker keeps RECONFIG open through handoff; pair with -AdaOvr/-AdaOvrStartup)'
+    }
+  }
+}
+# Display order for the build prompt (hashtables are unordered)
+$PayloadVariantOrder = @{
+  ga102 = @('six', 'doors59')
+  tu10x = @('doors328')
+  ad102 = @('feat-reconf')
+}
+
+function Get-PayloadVariantKey($famRaw) {
+  # family alias -> variant-table key ('ga102'/'tu10x'/'ad102'); $null when
+  # the family does not map (e.g. 'all', or 'localhost' before the stick json
+  # resolved). Shared by the -PayloadVariant flag path and the build prompt.
+  switch -Regex (([string]$famRaw).ToLower()) {
+    '^(ga102|ga10x|ampere|30)$' { return 'ga102' }
+    '^(tu10x|tu1x|turing|20)$'  { return 'tu10x' }
+    '^(ad102|ad10x|ada|40)$'    { return 'ad102' }
+  }
+  return $null
+}
+
+function Get-PayloadVariantSpec($famRaw, $variant) {
+  # Normalizes a family alias to a variant-table key and validates the variant
+  # name. Returns the spec hashtable (with Key + Name + StickName added), or
+  # $null when no variant is requested. Fails clearly on unmappable families
+  # ('all', 'localhost' before the maker resolved) or on a variant not valid
+  # for the resolved family.
+  if (-not $variant) { return $null }
+  $key = Get-PayloadVariantKey $famRaw
+  if (-not $key) {
+    Fail "-PayloadVariant: family '$famRaw' does not map to a payload variant - pass -Family ga102 / tu10x / ad102 (or the aliases 30 / 40 / 20), or -Family localhost once the stick json is resolved"
+  }
+  $tbl = $PayloadVariants[$key]
+  $vname = $variant.ToLower()
+  if (-not $tbl.ContainsKey($vname)) {
+    Fail "-PayloadVariant '$variant' does not exist for $key. Valid: $($tbl.Keys -join ', ') (or omit it for the default release payload)"
+  }
+  $spec = $tbl[$vname]
+  $spec['Key'] = $key
+  $spec['Name'] = $vname
+  $spec['StickName'] = "v67-$key-four-plm.bin"
+  return $spec
+}
+
+function Invoke-PayloadVariantAsk($famRaw) {
+  # The plain-build offer (step 3.5): a numbered list of this family's
+  # variants; Enter (or unparsable input) keeps the release payload - same
+  # forgiving style as the TPC pick. All display goes through Write-Host so
+  # the return value is the spec hashtable (or $null) ONLY. Console runs
+  # only; the caller gates on that. Unmappable families ('all', unresolved
+  # 'localhost') get a one-line note and no offer.
+  $key = Get-PayloadVariantKey $famRaw
+  if (-not $key) {
+    Write-Host "no payload options for family '$famRaw' - keeping the release payload"
+    return $null
+  }
+  $order = $PayloadVariantOrder[$key]
+  Write-Host ''
+  Write-Host "$key payload options (detected family; Enter = keep the release default):"
+  for ($i = 0; $i -lt $order.Count; $i++) {
+    Write-Host ("  {0}) {1,-12} - {2}" -f ($i + 1), $order[$i], $PayloadVariants[$key][$order[$i]].Short)
+  }
+  $ans = $null
+  try { $ans = Read-Host 'Payload variant [number, Enter = release default]' } catch { $ans = $null }
+  if (-not $ans -or -not $ans.Trim()) { return $null }
+  $ans = $ans.Trim().ToLower()
+  if ($ans -match '^([0-9]+)$') {
+    $n = [int]$ans
+    if ($n -ge 1 -and $n -le $order.Count) {
+      $vname = $order[$n - 1]
+      $spec = $PayloadVariants[$key][$vname]
+      $spec['Key'] = $key
+      $spec['Name'] = $vname
+      $spec['StickName'] = "v67-$key-four-plm.bin"
+      return $spec
+    }
+  }
+  Write-Host "ignoring '$ans' - keeping the release default payload" -ForegroundColor Yellow
+  return $null
+}
+
 # ---- -TpcMapOnly: run just the ssdiag TPC/GPC snapshot, then exit -------------
 # This is what the elevated window launched from step 6.6 re-runs; it can also
 # be called directly: build-stick.ps1 -TpcMapOnly [-Ssdiag PATH] [-Root X:\]
@@ -703,6 +852,38 @@ Step "3/6  make-usbroot (loader + $Family assets -> $Root)"
 $loader = Join-Path $Root 'EFI\BOOT\BOOTX64.EFI'
 if (-not (Test-Path $loader)) { Fail "maker did not produce $loader" }
 
+# ---- 3.5 payload variant: -PayloadVariant flag, or a plain-build prompt --------
+# Runs AFTER the maker (which re-stages the release payload every build) and
+# before tx.ini/Route B, so the variant always wins. Staged under the loader's
+# fixed payload name; rebuilding without choosing one restores the release
+# payload. -PayloadVariant skips the prompt; console runs get the prompt,
+# scripted runs (redirected stdin) stay silent and keep the default.
+$pvFam = Get-ResolvedFamily
+$pvSpec = $null
+if ($PayloadVariant) {
+  $pvSpec = Get-PayloadVariantSpec $pvFam $PayloadVariant
+} elseif (-not [Console]::IsInputRedirected) {
+  $pvSpec = Invoke-PayloadVariantAsk $pvFam
+}
+if ($pvSpec) {
+  Step "3.5/6 payload variant: $($pvSpec.Name) ($($pvSpec.Key))"
+  $pvLocal = Get-Pinned @{ Name = $pvSpec.CacheName; Url = $pvSpec.Url; Sha = $pvSpec.Sha } (Join-Path $Work 'dl')
+  $pvTarget = Join-Path $Root $pvSpec.StickName
+  if (-not (Test-Path $pvTarget)) { Fail "maker did not place $pvTarget - family/variant mismatch" }
+  Copy-Item $pvLocal $pvTarget -Force
+  $pvHash = (Get-FileHash $pvTarget -Algorithm SHA256).Hash
+  if ($pvHash -ne $pvSpec.Sha) { Fail "staged payload sha256 mismatch: $pvHash" }
+  "staged         : $($pvSpec.StickName)  sha256 $($pvHash.Substring(0, 16))..."
+  "variant        : $($pvSpec.Note)"
+  if ($pvSpec.Marker) {
+    [System.IO.File]::WriteAllText((Join-Path $Root $pvSpec.Marker), '', (New-Object System.Text.UTF8Encoding($false)))
+    "marker         : created empty $($pvSpec.Marker) ($($pvSpec.MarkerNote))"
+  }
+  if ($pvSpec.Fnv) { "boot warning     : expect 'PROVENANCE MISMATCH fnv1a32=$($pvSpec.Fnv)' - expected, the loader continues" }
+  else { 'boot warning     : expect a PROVENANCE MISMATCH warning (custom payload) - the loader continues' }
+  'note           : rebuilding without a variant restores the release payload.'
+}
+
 # ---- 4. optional TPC unlock (tx.ini; AFTER the maker, which clears it) -------
 Step "4/6  TPC unlock config"
 if (-not $TpcUnlock) {
@@ -856,9 +1037,10 @@ if ((Get-ResolvedFamily) -like 'ad*' -and ($null -eq $script:AdaTpcRecCount -or 
   ''
   'Ada TPC recovery is in-OS, not an EFI-side tx.ini: it rides on the stick'
   'boot + the ssdiag logon race (auto-replayed at every logon once installed'
-  'below). Chips whose default payload rejects the recipe need the'
-  'maintainer''s payload swap first - full recipe + caveat: README "Ada TPC'
-  'route" section (repo issue #369).'
+  'below). Chips whose default payload rejects the recipe need the dual-gate'
+  'payload - the build prompt offers it (pick feat-reconf when it appears);'
+  '-PayloadVariant feat-reconf or the manual swap in the README "Ada TPC'
+  'route" section also work (repo issue #369).'
 }
 # Ada: ask before anything in-OS runs - two independent y/N questions at the
 # end of a plain build: (1) install the automatic logon race (Ada startup ovr;

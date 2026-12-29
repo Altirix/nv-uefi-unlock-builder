@@ -64,6 +64,28 @@ then `.\build-stick.ps1`.
 | -Work DIR                   | downloads/cache location (default %TEMP%\nvuu-builder)   |
 | -Label NAME                 | built volume name ('' = skip the rename)                 |
 | -Ssdiag PATH                | override the map-snapshot binary                         |
+| -PayloadVariant N           | skip the payload prompt, stage this variant directly (see below) |
+
+## Payload variants
+
+A plain build ASKS which payload to use - a numbered offer per the
+detected family (ga102: six / doors59, tu10x: doors328, ad102:
+feat-reconf), Enter = keep the release default. No flag needed;
+`-PayloadVariant N` just skips the prompt. The options are sha-pinned
+experimental assets from the v2.3.0-rc-ampere-diag release (staged as
+`v67-<family>-four-plm.bin`; rebuild and press Enter to restore the
+release payload). Custom payloads print an expected PROVENANCE MISMATCH
+warning at boot (fnv1a32 printed when documented) and continue.
+
+| Family | Variant       | What it is |
+|--------|---------------|------------|
+| ga102  | `six`         | ampere-diag six-write (opens FEAT/D0/D8/E0, probes 0x821058) - first attempt, same role as default |
+| ga102  | `doors59`     | 59-write all-gates fallback - the documented remedy when `loader.log` shows `TPC-EDIT: CHECK FAILED preflight` (GA102 chain simulation-validated; grammar field-proven on GA106) |
+| tu10x  | `doors328`    | 328-write aggressive all-gates (TU102/TU104/TU106 only; never with `\tx-wdata-probe.txt`) |
+| ad102  | `feat-reconf` | dual-gate SS+OVR payload + empty `\tx-ada-feat-only.txt` marker - the #369 Ada TPC route |
+
+After a variant boot, check `loader.log` on the stick for the verdict
+(`34 -> 36`-style TPC lines, no `ETpcEdit`).
 
 ## Ada TPC route (repo issue #369)
 
@@ -81,10 +103,11 @@ EFI-side tpc_unlock is refused on Ada; TPC recovery is in-OS:
   delete `C:\ProgramData\NV-Unlock`, delete the startup-folder bat.
 - Payload caveat: the stick carries the default Ada payload
   (v67-ad102-four-plm.bin, RECONFIG open). Chips whose base recipe still
-  refuses need the maintainer's dual-gate
-  v67-ad102-feat-reconf-open.bin + an empty `\tx-ada-feat-only.txt`
-  marker (maintainer-provided, issue #369; the builder does not fetch
-  it). Linux equivalent: `diag-unlock.py --ovr-race`.
+  refuses need the dual-gate v67-ad102-feat-reconf-open.bin + an empty
+  `\tx-ada-feat-only.txt` marker - the builder now fetches + sha-verifies
+  it: the build prompt offers it (pick feat-reconf when it appears), or
+  rebuild with `-PayloadVariant feat-reconf` (issue #369). Linux
+  equivalent: `diag-unlock.py --ovr-race`.
 
 ## Downloads + cache
 
