@@ -48,6 +48,9 @@ then `.\build-stick.ps1`.
 4. Shutdown -> set the one-time password -> reboot -> Enroll MOK ->
    enter the password.
 5. Loader: Space/Enter within 30s to run the GPU transaction.
+   (If the build wrote `\i_know_what_i_am_doing.txt`, the loader
+   auto-runs after 5s instead - any key still aborts. Remove by
+   deleting that file from the stick.)
 
 ## Flags (usually not needed)
 
@@ -65,6 +68,7 @@ then `.\build-stick.ps1`.
 | -Label NAME                 | built volume name ('' = skip the rename)                 |
 | -Ssdiag PATH                | override the map-snapshot binary                         |
 | -PayloadVariant N           | skip the payload prompt, stage this variant directly (see below) |
+| -AutoRun                    | write `\i_know_what_i_am_doing.txt` (auto-run at boot, no 30s wait); plain build offers this (default no) |
 
 ## Payload variants
 

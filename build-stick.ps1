@@ -40,6 +40,13 @@
 #   with no UAC prompt. Needs admin; verify via ada-ovr.log. A plain Ada
 #   build offers this install at the end (one y + one UAC).
 #
+# Optional: -AutoRun   write \i_know_what_i_am_doing.txt to the stick so the
+#   loader auto-runs the GPU transaction at every boot (5s countdown, any key
+#   aborts) instead of waiting up to 30s for Space/Enter. A plain console build
+#   offers this (default no); -AutoRun skips the question. Cosmetic to the MOK
+#   hash; remove by deleting the file from the stick. Does NOT unlock anything
+#   new - same transaction, just no keypress needed.
+#
 # Optional: -PayloadVariant NAME   swap the release GPU payload for a
 #   sha-pinned experimental asset from the v2.3.0-rc-ampere-diag release,
 #   staged under the loader's fixed name v67-<family>-four-plm.bin. A plain
@@ -96,6 +103,7 @@ param(
   [switch]$TpcMapOnly,
   [switch]$AdaOvr,
   [switch]$AdaOvrStartup,
+  [switch]$AutoRun,
   [string]$Root      = $PSScriptRoot,
   [string]$Work      = (Join-Path $env:TEMP 'nvuu-builder')
 )
@@ -1077,6 +1085,27 @@ if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
     }
   }
 }
+# Auto-run marker: skip the 30s boot confirmation so the loader auto-runs the
+# transaction at every boot (any key still aborts). -AutoRun writes it without
+# asking; a plain console build offers it (default no); scripted runs stay
+# silent. The marker is an empty stick-root file the loader reads at boot -
+# cosmetic to the MOK hash (not part of any enrollment). Remove by deleting
+# \i_know_what_i_am_doing.txt from the stick.
+$autoRunMarker = Join-Path $Root 'i_know_what_i_am_doing.txt'
+$autoRunWant = $AutoRun
+if (-not $AutoRun -and -not [Console]::IsInputRedirected) {
+  ''
+  try { $arAns = Read-Host 'Skip the 30s boot confirmation? The stick will auto-run the unlock at every boot (any key still aborts). [y/N]' } catch { $arAns = $null }
+  if ($arAns -match '^[yY]') { $autoRunWant = $true }
+}
+if ($autoRunWant) {
+  [System.IO.File]::WriteAllText($autoRunMarker, '', (New-Object System.Text.UTF8Encoding($false)))
+  'auto-run         : \i_know_what_i_am_doing.txt written - loader auto-runs at'
+  '                   every boot (5s, any key aborts). Remove: delete that file.'
+} elseif (Test-Path $autoRunMarker) {
+  'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept).'
+}
+
 ''
 'Next boot on THIS pc:'
 '  1. Suspend BitLocker first if enabled: Suspend-BitLocker -MountPoint C: -RebootCount 2'
