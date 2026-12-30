@@ -88,7 +88,7 @@ In a PowerShell window you can also run
 | -Label NAME | Name the built volume. '' skips the rename. |
 | -Ssdiag PATH | Use a different map-snapshot tool. |
 | -PayloadVariant N | Skip the payload ask and stage this variant (below). |
-| -AutoRun | Write `\i_know_what_i_am_doing.txt` (auto-run at boot, no 30s wait). A plain build offers this: y writes it, n removes an old marker, Enter keeps it. |
+| -AutoRun | Write `\i_know_what_i_am_doing.txt` (auto-run at boot, no 30s wait). The maker script asks about this at build time; the builder no longer re-asks. |
 
 ## Turing whole-GPC unlock (rc7, issue #415)
 
@@ -114,6 +114,18 @@ them crashes the driver.
   `DEVCAP bit28`, and the TPC matrix first. All state is volatile. Use
   S4 or a cold boot; S3 bypasses the loader and desyncs topology.
 - GA10x and Ada refuse `-GpcUnlock` (Turing only).
+
+## Turing GSP firmware mode (Code 43 fix)
+
+A Turing target needs Windows GSP firmware mode, or the unlocked card
+TDR-loops and shows Code 43. The builder stages `enable-turing-unlock.ps1`
+on the stick (sha-pinned to the rc7 tag). On the target, run it from an
+elevated PowerShell, then RESTART:
+
+    .\enable-turing-unlock.ps1
+
+It sets `EnableGpuFirmware=1` for the Turing GPU. `-Remove` reverts it.
+The maker also warns during the build if GSP mode looks off.
 
 ## Payload variants
 
@@ -174,6 +186,7 @@ Ada refuses EFI-side tpc_unlock. TPC recovery happens in the OS:
 | make-secureboot-cert.ps1 | commit 3a2144d |
 | shim-signed + MokManager (Ubuntu deb) | 1.59+15.8-0ubuntu2 |
 | ssdiag (TPC map snapshot) | 0.9.14 |
+| enable-turing-unlock.ps1 (Turing GSP switch) | v2.3.0-rc7 |
 | Payload variants (optional) | v2.3.0-rc-ampere-diag |
 
 The tools carry hardcoded sha256 hashes; the loader zip is checked

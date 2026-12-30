@@ -81,10 +81,10 @@
 # Optional: -AutoRun   write \i_know_what_i_am_doing.txt to the stick,
 #   so the loader auto-runs the GPU transaction at every boot (5s
 #   countdown, any key aborts) instead of waiting up to 30s for
-#   Space/Enter. A plain console build offers this (default no);
-#   -AutoRun skips the question. It does not change the MOK hash.
-#   Remove it by deleting the file from the stick. It does NOT unlock
-#   anything new - same transaction, just no keypress.
+#   Space/Enter. The maker script asks about this at build time; the
+#   builder no longer re-asks. -AutoRun writes the marker directly.
+#   It does not change the MOK hash. Remove it by deleting the file
+#   from the stick.
 #
 # Optional: -PayloadVariant NAME   swap the release GPU payload for a
 #   sha-pinned experimental asset from the v2.3.0-rc-ampere-diag
@@ -525,6 +525,16 @@ $SsdiagPin = @{
   Sha = '28173CCEEDC35A68B2794D0096AAD07B82B058E2DC90E999D8DE49C0429A7C0C'
 }
 
+# enable-turing-unlock.ps1 (upstream tools/windows): sets the Windows GSP
+# firmware switch (EnableGpuFirmware=1) that a Turing target needs, or the
+# unlocked card TDR-loops (Code 43). Shipped on the stick (best effort).
+# Pinned to the rc7 tag like the loader.
+$TuringHelperPin = @{
+  Name = 'enable-turing-unlock.ps1'
+  Url  = "https://raw.githubusercontent.com/$Repo/$PinnedTag/tools/windows/enable-turing-unlock.ps1"
+  Sha  = 'A8BDFBA172F6C899F203D6821C3184236029947B30B4D34DCB1FF813E8D6430E'
+}
+
 function Get-Pinned($p, $dir) {
   $dest = Join-Path $dir $p.Name
   if ((Test-Path $dest) -and ((Get-FileHash $dest -Algorithm SHA256).Hash -eq $p.Sha)) {
@@ -560,6 +570,32 @@ function Get-SsdiagBestEffort($dir) {
     return $dest
   } catch {
     Write-Host "WARNING: could not obtain $($SsdiagPin.Name) ($($_.Exception.Message)) - TPC map snapshot skipped" -ForegroundColor Yellow
+    return $null
+  }
+}
+
+# Best-effort fetch of the pinned Turing helper: same shape as
+# Get-SsdiagBestEffort - any problem warns and returns $null (never
+# blocks the build).
+function Get-TuringHelperBestEffort($dir) {
+  $dest = Join-Path $dir $TuringHelperPin.Name
+  try {
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if ((Test-Path $dest) -and ((Get-FileHash $dest -Algorithm SHA256).Hash -eq $TuringHelperPin.Sha)) {
+      Write-Host "cached   : $($TuringHelperPin.Name)"
+      return $dest
+    }
+    Write-Host "downloading: $($TuringHelperPin.Name)"
+    Invoke-WebRequest -Uri $TuringHelperPin.Url -OutFile $dest -UseBasicParsing
+    $h = (Get-FileHash $dest -Algorithm SHA256).Hash
+    if ($h -ne $TuringHelperPin.Sha) {
+      Remove-Item $dest -Force
+      Write-Host "WARNING: sha256 mismatch for $($TuringHelperPin.Name) - Turing helper not staged" -ForegroundColor Yellow
+      return $null
+    }
+    return $dest
+  } catch {
+    Write-Host "WARNING: could not obtain $($TuringHelperPin.Name) ($($_.Exception.Message)) - Turing helper not staged" -ForegroundColor Yellow
     return $null
   }
 }
@@ -731,33 +767,13 @@ function Invoke-PayloadVariantAsk($famRaw) {
 # The loader's auto-run toggle: an empty stick-root file read at boot.
 # Present -> the GPU transaction auto-runs after a 5s countdown (any key
 # aborts). Absent -> the loader waits up to 30s for Space/Enter. It does
-# not change the MOK hash (not part of any enrollment). The stick's
-# state always ends up matching the answer: y writes, an explicit n
-# removes an earlier marker, and Enter keeps whatever is already there
-# (Enter means "no preference", not "remove my marker").
+# not change the MOK hash (not part of any enrollment). The maker script
+# asks about this at build time; -AutoRun writes the marker directly.
 function Set-AutoRunMarker($root) {
   [System.IO.File]::WriteAllText((Join-Path $root 'i_know_what_i_am_doing.txt'), '', (New-Object System.Text.UTF8Encoding($false)))
   'auto-run         : \i_know_what_i_am_doing.txt written - loader auto-runs at'
   '                   every boot (5s countdown, any key aborts). Remove: delete'
   '                   that file from the stick.'
-}
-
-function Invoke-AutoRunAsk($root) {
-  # Console-only y/N; the caller gates on that (same pattern as the TPC
-  # ask). No marker + no/Enter: stay silent (default state, nothing changes).
-  $marker = Join-Path $root 'i_know_what_i_am_doing.txt'
-  ''
-  try { $ans = Read-Host 'Skip the 30s boot confirmation? The stick will auto-run the unlock at every boot (any key still aborts). [y/N]' } catch { $ans = $null }
-  if ($ans -match '^[yY]') {
-    Set-AutoRunMarker $root
-  } elseif ($ans -match '^[nN]' -and (Test-Path $marker)) {
-    Remove-Item $marker -Force
-    'auto-run         : \i_know_what_i_am_doing.txt removed - the stick keeps the'
-    '                   30s boot confirmation.'
-  } elseif (Test-Path $marker) {
-    'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept;'
-    '                   answer n to remove it, or y to re-arm).'
-  }
 }
 
 # ---- -TpcMapOnly: run just the ssdiag TPC/GPC snapshot, then exit -------------
@@ -1041,6 +1057,17 @@ Step "3/6  make-usbroot (loader + $Family assets -> $Root)"
 $loader = Join-Path $Root 'EFI\BOOT\BOOTX64.EFI'
 if (-not (Test-Path $loader)) { Fail "maker did not produce $loader" }
 
+# ---- Turing GSP-mode helper: ship it on the stick (best effort) ----------------
+# A Turing target needs Windows GSP firmware mode (EnableGpuFirmware=1), or
+# the unlocked card TDR-loops (Code 43). enable-turing-unlock.ps1 (upstream,
+# sha-pinned) sets that switch. Stage it on the stick so any Turing target has
+# it. Best effort: a failed fetch warns and skips - it never blocks the build.
+$turingHelper = Get-TuringHelperBestEffort (Join-Path $Work 'dl')
+if ($turingHelper) {
+  Copy-Item $turingHelper (Join-Path $Root 'enable-turing-unlock.ps1') -Force
+  "staged         : enable-turing-unlock.ps1 (Turing targets: run it elevated, then RESTART)"
+}
+
 # ---- 3.5 payload variant: -PayloadVariant flag, or a plain-build prompt --------
 # Runs AFTER the maker (which re-stages the release payload every build)
 # and before tx.ini/Route B, so the variant always wins. Staged under the
@@ -1295,18 +1322,16 @@ if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
     }
   }
 }
-# Auto-run marker decision (functions above): -AutoRun writes without
-# asking; a console build offers y/N (an explicit n removes an earlier
-# marker so the stick matches the answer); scripted runs keep the stick
-# state untouched.
+# Auto-run marker: the maker script asks about the 30s boot confirmation
+# at build time (its [marker] menu), so the builder no longer re-asks.
+# -AutoRun still writes the marker directly (explicit opt-in); a marker
+# already on the stick is kept and reported.
 $autoRunMarkerPath = Join-Path $Root 'i_know_what_i_am_doing.txt'
 if ($AutoRun) {
   Set-AutoRunMarker $Root
-} elseif (-not [Console]::IsInputRedirected) {
-  Invoke-AutoRunAsk $Root
 } elseif (Test-Path $autoRunMarkerPath) {
   'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept;'
-  '                   scripted run - manage it with -AutoRun or at a console).'
+  '                   the maker asked at build time; use -AutoRun to re-arm).'
 }
 
 ''
