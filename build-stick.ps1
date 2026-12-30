@@ -1,104 +1,151 @@
-# build-stick.ps1 - self-contained bootstrap builder for an nv-uefi-unlocker
+# build-stick.ps1 - a self-contained builder for an nv-uefi-unlocker
 # Secure Boot Route B (MokManager hash-enrollment) boot stick.
 #
-# HOW TO USE (on the TARGET pc):
-#   1. Format a USB stick FAT32 and copy ONLY this file onto it.
-#   2. On that pc run:   powershell -ExecutionPolicy Bypass -File F:\build-stick.ps1
-#      (F:\ = wherever this file lives; it builds the stick it sits on.)
-#   3. It downloads everything pinned (nothing vendored), verifies sha256, builds
-#      the stick root for THIS pc's GPU (-Family localhost auto-detects), stages
-#      the shim + MokManager, then prints the next-boot enrollment steps.
+# HOW TO USE (on the target pc):
+#   1. Format a USB stick FAT32. Copy this one file onto it.
+#   2. On that pc, run:  powershell -ExecutionPolicy Bypass -File F:\build-stick.ps1
+#      (F:\ = wherever this file lives. It builds the stick it sits on.)
+#   3. The builder downloads everything it needs (nothing is vendored),
+#      checks sha256, builds the stick root for this pc's GPU
+#      (-Family localhost auto-detects), stages the shim + MokManager,
+#      then prints the next-boot enrollment steps.
+#
+# Supported GPUs (upstream routing - one payload per family; the loader
+# reads the real die id at boot and adapts, so every die of a family
+# works):
+#   tu10x  RTX 20     TU102/104/106, TITAN/Quadro RTX, CMP 40/50HX
+#   tu11x  GTX 16     TU116/117, CMP 30HX (mainline since v2.3.0-rc6)
+#   ga102  RTX 30     GA102/104/106 (family asset label - not GA102-only)
+#   ad102  RTX 40     AD102/103/104/106/107 (same: family label)
+# Not supported upstream: pre-Turing (GTX 900/10), GA100 (A100), Hopper,
+# RTX 50 / Blackwell. Full per-card matrix + device-id ranges: upstream
+# docs/compatibility.md.
+#
+# Ampere TPC note: tested GA10x samples (issue #404) show that cut TPCs
+# are fused off (SECURE_FUSE_RESENSE_DISABLE = 1). TPC recovery did not
+# work on a tested card. The base unlock (SS/Quadro/ReBAR) still works.
+# The Ampere asks offer a clear skip: answer 0 (or Enter) for no TPC
+# unlock. GPC unlock is Turing-only (see -GpcUnlock).
 #
 # Pinned downloads (all sha256-verified before use):
-#   - nv-uefi-unlocker v2.3.0-rc6 release zip  (loader + make-usbroot + assets)
+#   - nv-uefi-unlocker v2.3.0-rc7 release zip  (loader + make-usbroot + assets)
 #   - pe-sbat.exe from the v2.3.0-rc1 release page (.sbat patch tool)
 #   - make-secureboot-cert.ps1 pinned to commit 3a2144d (verified revision)
 #   - Ubuntu shim-signed 1.59+15.8-0ubuntu2 deb (MS-signed shim + MokManager)
-#   - ssdiag-x86_64-windows-0.9.13.exe from the pinned tag's release page
-#     (best-effort: only fetched for the TPC map snapshot in step 6.6)
+#   - ssdiag-x86_64-windows-0.9.14.exe from the pinned tag's release page
+#     (best effort: only for the TPC map snapshot in step 6.6)
 #
 # Optional: -TpcUnlock all-off | GPC0.TPC0 | GPC1.TPC4,GPC2.TPC0 ...
-#   (omit it and the builder asks interactively after the 6.6 snapshot:
-#   it lists the map's OFF/REC cells and writes \tx.ini on your pick)
-#   writes \tx.ini to arm the TPC fuse-shadow unlock. tu10x: all-off OK;
-#   ga102: explicit positions ONLY (all-off refused); Ada: tpc_unlock is not
-#   supported from EFI (AD107 does explicit tpc_lock only; Ada TPC unlock is
-#   the Windows ssdiag --ovr-race route). Writes are volatile shadows; a power
-#   cycle reverts. tx.ini never affects the MOK hash (loader binary unchanged).
+#   Omit it and the builder asks after the 6.6 snapshot: it lists the
+#   map's OFF/REC cells and writes \tx.ini from your pick. It writes
+#   \tx.ini to arm the TPC fuse-shadow unlock.
+#   tu10x: all-off is fine. tu11x (GTX 16): standard picks (all-off
+#   optional, card-dependent). ga102: explicit positions only (all-off
+#   is refused). The ask offers 0 = no TPC unlock (base unlock only) on
+#   every family. Ada: EFI-side tpc_unlock is not supported (AD107 does
+#   explicit tpc_lock only; Ada TPC unlock uses the Windows ssdiag
+#   --ovr-race route). Writes are volatile shadows; a power cycle
+#   reverts them. tx.ini never changes the MOK hash (the loader binary
+#   is unchanged).
+#   The Quadro override is ON by default for 20/30/40 series (rc6
+#   reverse gate). Opt out with quadro = false in tx.ini, or a
+#   \tx-no-quadro.txt marker.
 #
-# Optional: -AdaOvr   Ada only: runs the documented in-OS TPC step directly
-#   (ssdiag --ovr-race --sync-wpr --select <devid>, device id read from this
-#   pc's GPU, relaunches elevated when needed). The race only takes effect
-#   when the boot already has the stick unlock applied - a plain Ada build
-#   offers this at the end (one y + one UAC), and this flag also runs it
-#   standalone. Volatile: replay after every cold boot.
+# Optional: -GpcUnlock SPEC    Turing only (rc7, issue #415): revive
+#   whole-row-disabled GPCs with the two-pass PCIe FLR path. SPEC =
+#   all-off (auto-selects every whole-row-disabled GPC with recoverable
+#   TPCs) or an explicit list (GPC0,GPC2). Without -TpcUnlock the
+#   builder writes the standard rc7 pairing (gpc_unlock + tpc_unlock =
+#   all-off); with -TpcUnlock it writes both keys together. Factory
+#   [DEF] TPCs stay off (forcing them crashes the driver). It requires
+#   PCIe FLR (DEVCAP bit28); non-FLR cards (e.g. T10) fail closed in
+#   the loader. The interactive TPC ask offers this automatically when
+#   the map shows a whole-row-disabled GPC; -GpcUnlock is the scripted
+#   path. GA10x/Ada refuse it (Turing-only).
 #
-# Optional: -AdaOvrStartup   Ada only, one-time setup: installs the race as a
-#   SYSTEM logon task (%ProgramData%\NV-Unlock\ssdiag.exe + ada-ovr.bat +
-#   task "NV-Unlock AdaOvr" + a "NV-Unlock AdaOvr.bat" status entry in the
-#   user's Startup folder), so every logon replays the volatile override
-#   with no UAC prompt. Needs admin; verify via ada-ovr.log. A plain Ada
-#   build offers this install at the end (one y + one UAC).
+# Optional: -AdaOvr   Ada only: run the documented in-OS TPC step
+#   directly (ssdiag --ovr-race --sync-wpr --select <devid>; device id
+#   read from this pc's GPU; relaunches elevated when needed). The race
+#   only works when the boot already has the stick unlock applied. A
+#   plain Ada build offers this at the end (one y + one UAC); this flag
+#   also runs it standalone. Volatile: replay after every cold boot.
 #
-# Optional: -AutoRun   write \i_know_what_i_am_doing.txt to the stick so the
-#   loader auto-runs the GPU transaction at every boot (5s countdown, any key
-#   aborts) instead of waiting up to 30s for Space/Enter. A plain console build
-#   offers this (default no); -AutoRun skips the question. Cosmetic to the MOK
-#   hash; remove by deleting the file from the stick. Does NOT unlock anything
-#   new - same transaction, just no keypress needed.
+# Optional: -AdaOvrStartup   Ada only, one-time setup: install the race
+#   as a SYSTEM logon task (%ProgramData%\NV-Unlock\ssdiag.exe +
+#   ada-ovr.bat + task "NV-Unlock AdaOvr" + a "NV-Unlock AdaOvr.bat"
+#   status entry in the user's Startup folder). Every logon then
+#   replays the volatile override with no UAC prompt. Needs admin;
+#   check ada-ovr.log. A plain Ada build offers this install at the end
+#   (one y + one UAC).
+#
+# Optional: -AutoRun   write \i_know_what_i_am_doing.txt to the stick,
+#   so the loader auto-runs the GPU transaction at every boot (5s
+#   countdown, any key aborts) instead of waiting up to 30s for
+#   Space/Enter. A plain console build offers this (default no);
+#   -AutoRun skips the question. It does not change the MOK hash.
+#   Remove it by deleting the file from the stick. It does NOT unlock
+#   anything new - same transaction, just no keypress.
 #
 # Optional: -PayloadVariant NAME   swap the release GPU payload for a
-#   sha-pinned experimental asset from the v2.3.0-rc-ampere-diag release,
-#   staged under the loader's fixed name v67-<family>-four-plm.bin. A plain
-#   build ASKS instead - a numbered offer per the detected family (ga102:
-#   six/doors59, tu10x: doors328, ad102: feat-reconf; Enter = release
-#   default), so no flag is needed; -PayloadVariant skips the ask. A rebuild
-#   without choosing a variant restores the release payload - the maker
-#   re-stages it every run. ga102: six | doors59 (59-write all-gates fallback - the remedy
-#   when the loader logs "TPC-EDIT: CHECK FAILED preflight"); tu10x: doors328
-#   (aggressive all-gates, TU102/TU104/TU106 only - never combine with
-#   \tx-wdata-probe.txt); ad102: feat-reconf (dual-gate + empty
-#   \tx-ada-feat-only.txt marker - the #369 Ada TPC route). Custom payloads
-#   are not in the loader's pin list: expect a PROVENANCE MISMATCH warning at
-#   boot (the expected fnv1a32 is printed when documented) - the loader
-#   continues.
+#   sha-pinned experimental asset from the v2.3.0-rc-ampere-diag
+#   release, staged under the loader's fixed name
+#   v67-<family>-four-plm.bin. A plain build asks instead - a numbered
+#   offer per the detected family (Enter = release default), so no flag
+#   is needed; -PayloadVariant skips the ask. Options: ga102 (RTX 30):
+#   six | doors59 (59-write all-gates fallback - the remedy when the
+#   loader logs "TPC-EDIT: CHECK FAILED preflight"); tu10x (RTX 20):
+#   doors328 (aggressive all-gates, TU102/TU104/TU106 only - never
+#   combine with \tx-wdata-probe.txt). No experimental variants exist
+#   for tu11x (GTX 16) or ad102 (Ada): the release payload is already
+#   the mainline golden for both (the old Ada feat-reconf payload +
+#   marker are retired upstream). The ask offers 0 = no TPC payload
+#   (release default) on every family; the Ampere note marks these as
+#   diagnostic. A rebuild without choosing a variant restores
+#   the release payload - the maker re-stages it every run. Custom
+#   payloads are not in the loader's pin list: expect a PROVENANCE
+#   MISMATCH warning at boot (the expected fnv1a32 is printed when
+#   documented) - the loader continues.
 #
-# Optional: -Label text   rename the built FAT32 volume (default NV-UNLOCK;
-#   '' skips the rename). Cosmetic only - the volume label is not part of any
-#   MOK hash; non-FAT32 roots are never touched.
+# Optional: -Label text   rename the built FAT32 volume (default
+#   NV-UNLOCK; '' skips the rename). Cosmetic only - the volume label
+#   is not part of any MOK hash; non-FAT32 roots are never touched.
 #
-# Optional: -Ssdiag PATH   override the ssdiag binary for the TPC map snapshot.
-#   By default the builder downloads ssdiag-x86_64-windows-0.9.13.exe from the
-#   pinned tag's release page (sha256-verified, cached in %TEMP%\nvuu-builder
-#   like the other tools) - never a local copy. After the build it saves the
-#   TPC/GPC map section of ssdiag's read-only deep scan to \tpc-map.txt on the
-#   stick. The deep scan needs admin (it installs the pinned pmxdrv probe
-#   driver for the duration): when the builder itself is not elevated it
-#   launches a hidden elevated copy of this script with -TpcMapOnly (one UAC
-#   prompt, no second window to read or close), waits for the scan, and prints
-#   the map here; declining the prompt just skips the snapshot. A failed ssdiag
-#   download just skips the step; the build always stays complete. -TpcMapOnly alone runs just the snapshot:
-#   powershell -File build-stick.ps1 -TpcMapOnly
+# Optional: -Ssdiag PATH   override the ssdiag binary for the TPC map
+#   snapshot. By default the builder downloads
+#   ssdiag-x86_64-windows-0.9.14.exe from the pinned tag's release page
+#   (sha256-verified, cached in %TEMP%\nvuu-builder like the other
+#   tools) - never a local copy. After the build it saves the TPC/GPC
+#   map section of ssdiag's read-only deep scan to \tpc-map.txt on the
+#   stick. The deep scan needs admin (it installs the pinned pmxdrv
+#   probe driver for the duration). When the builder itself is not
+#   elevated, it launches a hidden elevated copy of this script with
+#   -TpcMapOnly (one UAC prompt, no second window to read or close),
+#   waits for the scan, and prints the map here. Declining the prompt
+#   just skips the snapshot. A failed ssdiag download just skips the
+#   step; the build always stays complete. -TpcMapOnly alone runs just
+#   the snapshot: powershell -File build-stick.ps1 -TpcMapOnly
 #
 # Version channels (GitHub API, checked at run time):
 #   -Check               print pinned vs latest stable/prerelease tags, then exit
 #   -Channel stable      newest non-prerelease release
 #   -Channel prerelease  newest of all releases
 #   -Tag vX.Y.Z          exact tag
-#   Non-pinned tags are verified against the release's own SHA256SUMS asset
-#   (not hardcoded); only v2.3.0-rc6 is fully tested with this builder, and
-#   anything older than 2.3.0-rcX predates the Route B toolchain - it warns.
+#   Non-pinned tags are verified against the release's own SHA256SUMS
+#   asset (not hardcoded). Only v2.3.0-rc7 is fully tested with this
+#   builder; anything older than 2.3.0-rcX predates the Route B
+#   toolchain - it warns.
 
 param(
   [string]$Family    = 'localhost',
   [string]$TpcUnlock = '',
+  [string]$GpcUnlock = '',
   [ValidateSet('pinned', 'stable', 'prerelease')]
   [string]$Channel   = 'pinned',
   [string]$Tag       = '',
   [switch]$Check,
   [string]$Label     = 'NV-UNLOCK',
   [string]$Ssdiag    = '',
-  [ValidateSet('', 'six', 'doors59', 'doors328', 'feat-reconf')]
+  [ValidateSet('', 'six', 'doors59', 'doors328')]
   [string]$PayloadVariant = '',
   [switch]$TpcMapOnly,
   [switch]$AdaOvr,
@@ -124,12 +171,13 @@ function Test-Admin {
 }
 
 # ---- colour handling for the ssdiag map ------------------------------------
-# ssdiag paints the map with ANSI VT codes on a real console but degrades to
-# plain text when its output is piped; SSDIAG_COLOR=force (per its --help)
-# pins the codes on even into a pipe, so tpc-map.txt carries the same colours
-# the live scan shows. Printing: the codes render natively in Windows
-# Terminal and in classic consoles once VT processing is enabled below; where
-# VT cannot be enabled the codes are stripped so conhost never shows junk.
+# ssdiag paints the map with ANSI VT codes on a real console, but it
+# falls back to plain text when its output goes to a pipe. SSDIAG_COLOR=
+# force (per its --help) keeps the codes on even in a pipe, so
+# tpc-map.txt carries the same colours as the live scan. Printing: the
+# codes render natively in Windows Terminal and in classic consoles once
+# VT processing is on (set below). Where VT cannot turn on, the codes
+# are stripped so conhost never shows junk.
 function ConvertFrom-Ansi($text) {
   return ($text -replace "$([char]27)\[[0-9;]*[A-Za-z]", '')
 }
@@ -162,8 +210,9 @@ function Write-MapText($text) {
 }
 
 function Get-ResolvedFamily {
-  # with -Family localhost the maker resolved the real family into
-  # nvuu-stick.json; gate on that, not on the literal word 'localhost'
+  # With -Family localhost, the maker resolved the real family into
+  # nvuu-stick.json. Gate on that file, not on the literal word
+  # 'localhost'.
   $fam = $Family.ToLower()
   if ($fam -eq 'localhost' -and (Test-Path (Join-Path $Root 'nvuu-stick.json'))) {
     try { $fam = ([string](Get-Content (Join-Path $Root 'nvuu-stick.json') -Raw | ConvertFrom-Json).families).ToLower() } catch { }
@@ -172,9 +221,9 @@ function Get-ResolvedFamily {
 }
 
 function Get-AdaDevId {
-  # PCI device ids (e.g. 28e1) of every NVIDIA GPU visible to this pc, for the
-  # in-OS ssdiag --select flag. The stick's nvuu-stick.json carries the family
-  # only, so WMI is the source. Returns an array (possibly empty).
+  # PCI device ids (e.g. 28e1) of every NVIDIA GPU this pc can see, for
+  # the in-OS ssdiag --select flag. The stick's nvuu-stick.json carries
+  # the family only, so WMI is the source. Returns an array (may be empty).
   $ids = @()
   try {
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
@@ -190,13 +239,14 @@ function Get-AdaDevId {
 }
 
 function Write-AdaOvrBat($path, $devid) {
-  # the logon-race launcher installed by -AdaOvrStartup: waits for the driver
-  # to settle, then runs the volatile override, logging everything next to
-  # itself. Plain ASCII + CRLF (cmd.exe bats must not carry a BOM).
+  # The logon-race launcher that -AdaOvrStartup installs: it waits for
+  # the driver to settle, then runs the volatile override and logs
+  # everything next to itself. Plain ASCII + CRLF (cmd.exe bats must
+  # not carry a BOM).
   $batLines = @(
     '@echo off'
     'rem NV-Unlock Ada TPC race - installed by build-stick.ps1 -AdaOvrStartup.'
-    'rem Volatile GPU override: replayed at every logon. Log: ada-ovr.log'
+    'rem Volatile GPU override: replays at every logon. Log: ada-ovr.log'
     'rem Remove: schtasks /Delete /TN "NV-Unlock AdaOvr" /F (then delete this folder)'
     'ping -n 16 127.0.0.1 >nul'
     'echo ==== %DATE% %TIME% ==== >>"%~dp0ada-ovr.log"'
@@ -207,13 +257,14 @@ function Write-AdaOvrBat($path, $devid) {
 }
 
 function Write-AdaOvrStartupBat($path, $instDir) {
-  # The visible Startup-folder entry installed by -AdaOvrStartup. The race
-  # itself is fired by the SYSTEM logon task (no UAC); this bat is the status
-  # check + pointer: it runs at every logon (instant, silent while the task is
-  # present), can be run manually for an immediate race, and spells out the
-  # file locations and removal right where the user can see them. The exe is
-  # NOT kept here - Startup executes everything in it, and ssdiag.exe needs
-  # the --ovr-race arguments that only the ProgramData bat carries.
+  # The visible Startup-folder entry that -AdaOvrStartup installs. The
+  # race itself runs in the SYSTEM logon task (no UAC); this bat is the
+  # status check and pointer. It runs at every logon (instant, and
+  # silent while the task is present), can run manually for an
+  # immediate race, and shows the file locations and removal right where
+  # the user can see them. The exe is NOT kept here - Startup executes
+  # everything in it, and ssdiag.exe needs the --ovr-race arguments that
+  # only the ProgramData bat carries.
   $stLines = @(
     '@echo off'
     'rem NV-Unlock Ada TPC race - installed by build-stick.ps1 -AdaOvrStartup.'
@@ -231,14 +282,16 @@ function Write-AdaOvrStartupBat($path, $instDir) {
   [System.IO.File]::WriteAllText($path, ($stLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
 }
 
-# OFF/REC cells of a TPC map are the unlock candidates: fuse/OFF and RECONF
-# cuts with no DEF/CP marker. GPC-disabled rows and DEF/?? cells are not
-# offered. Input may carry ANSI codes (SSDIAG_COLOR=force) - strip first.
+# The OFF/REC cells of a TPC map are the unlock candidates: fuse/OFF and
+# RECONF cuts with no DEF/CP marker. GPC-disabled rows and DEF/?? cells
+# are not offered. Input may carry ANSI codes (SSDIAG_COLOR=force) -
+# strip them first.
 function Get-TpcCandidates($mapLines) {
   $cands = @()
-  # column width comes from the map's own header row (TPC0 TPC1 ... TPCn):
-  # TPCs-per-GPC differs per chip (GA102 is 6; Turing/Ada rows can be wider or
-  # narrower), so never hard-code a width - fall back to all cells if no header
+  # The column width comes from the map's own header row (TPC0 TPC1 ...
+  # TPCn). TPCs-per-GPC differs per chip (GA102 is 6; Turing/Ada rows can
+  # be wider or narrower), so never hard-code a width - if there is no
+  # header, fall back to all cells.
   $cols = 0
   foreach ($ln in $mapLines) {
     $t = ConvertFrom-Ansi $ln
@@ -261,16 +314,33 @@ function Get-TpcCandidates($mapLines) {
   return $cands
 }
 
-# Ada map check (no input needed): EFI-side tpc_unlock is refused on Ada, so
-# the only question is whether there are RECONFIG cuts left to recover at all.
-# Nothing recoverable = the chip is already fully unlocked (or simply has no
-# cut TPCs): report that and skip. Otherwise list them and point at the route.
+function Get-DisabledGpcs($mapLines) {
+  # Whole-row-disabled GPCs: ssdiag marks them "GPC disabled" (0 TPC /
+  # 0 SM). These are the rc7 gpc_unlock candidates - Turing-only, revived
+  # with the two-pass PCIe FLR path (issue #415). Get-TpcCandidates
+  # skips these rows on purpose (their TPC cells are not tpc_unlock
+  # candidates on their own).
+  $gpcs = @()
+  foreach ($ln in $mapLines) {
+    $t = ConvertFrom-Ansi $ln
+    if ($t -match '^\s*GPC\d' -and $t -match 'GPC disabled') {
+      $gpcs += [regex]::Match($t, 'GPC\d').Value
+    }
+  }
+  return $gpcs
+}
+
+# Ada map check (no input needed). EFI-side tpc_unlock is refused on Ada,
+# so the only question is whether any RECONFIG cuts are left to recover.
+# Nothing recoverable means the chip is already fully unlocked (or has no
+# cut TPCs): report that and skip. Otherwise list them and point at the
+# route.
 function Show-AdaTpcCheck($mapLines) {
   $cands = @(Get-TpcCandidates $mapLines)
   $rec = @($cands | Where-Object { $_.Kind -eq 'REC' })
   $off = @($cands | Where-Object { $_.Kind -eq 'OFF' })
-  # stash the REC count for the end-of-build installer offer (the check itself
-  # only prints; callers never need the value on the pipeline)
+  # Stash the REC count for the end-of-build installer offer (the check
+  # only prints; callers never need the value on the pipeline).
   $script:AdaTpcRecCount = $rec.Count
   if ($rec.Count -eq 0) {
     ''
@@ -288,24 +358,66 @@ function Show-AdaTpcCheck($mapLines) {
 }
 
 # Interactive arming (console runs only, no -TpcUnlock given): number the
-# candidates, take a pick ('a' = all), write \tx.ini byte-identical to what
-# step 4 writes. Anything odd (no pick, bad numbers) just skips; Ada just
-# runs the map check above (no tx.ini is ever written on Ada).
+# candidates, take a pick ('a' = all), write \tx.ini byte-identical to
+# what step 4 writes. Anything odd (no pick, bad numbers) just skips. On
+# Ada it only runs the map check above (no tx.ini is ever written on Ada).
+# The ask offers 0 = no TPC unlock (base unlock only) on every family;
+# the Ampere note explains why 0 is the safe default there.
 function Invoke-TpcUnlockAsk($mapLines) {
   $fam = Get-ResolvedFamily
   if ($fam -like 'ad*') { Show-AdaTpcCheck $mapLines; return }
+  # rc7 Turing whole-GPC offer: when the map shows whole-row-disabled
+  # GPC(s), the standard pairing (gpc_unlock = all-off + tpc_unlock =
+  # all-off) is the headline unlock. Enter/y accepts; n falls through to
+  # TPC-level picks only.
+  if ($fam -like 'tu*') {
+    $dgpcs = @(Get-DisabledGpcs $mapLines)
+    if ($dgpcs.Count -gt 0) {
+      ''
+      "Whole-row-disabled GPC(s) on this map: $($dgpcs -join ', ')"
+      'rc7 gpc_unlock revives them (Turing two-pass PCIe FLR, issue #415:'
+      'the loader re-latches topology after FLR, then Pass 2 restores'
+      'FEAT/SS/Quadro; factory [DEF] TPCs stay off; cards without PCIe FLR'
+      'fail closed in the loader).'
+      try { $ans = Read-Host 'Revive with gpc_unlock = all-off + tpc_unlock = all-off (standard pairing)? [Y/n]' } catch { $ans = $null }
+      if (-not $ans -or -not $ans.Trim() -or $ans.Trim().ToLower() -match '^y') {
+        $txPath = Join-Path $Root 'tx.ini'
+        if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
+        Set-Content -Path $txPath -Value "gpc_unlock = all-off`ntpc_unlock = all-off`n" -Encoding ascii -NoNewline
+        "tx.ini armed    : gpc_unlock = all-off + tpc_unlock = all-off (family: $fam)"
+        'Standard rc7 pairing: every healthy cut TPC recovers, [DEF] stays off.'
+        'Takes effect on the next stick boot; a power cycle reverts. For'
+        'selective picks answer n here, or edit tx.ini by hand afterwards.'
+        return
+      }
+      'Skipping gpc_unlock - continuing with TPC-level picks only.'
+    }
+  }
   $cands = @(Get-TpcCandidates $mapLines)
   if ($cands.Count -eq 0) {
     'No OFF/REC unlock candidates on this map - tx.ini left unwritten.'
     return
   }
   ''
+  if ($fam -like '*ga102*') {
+    'Ampere note: tested GA10x samples (issue #404) show cut TPCs are fused'
+    'off (SECURE_FUSE_RESENSE_DISABLE = 1). TPC recovery did not work on a'
+    'tested card. The base unlock (SS/Quadro/ReBAR) still works. Answer 0'
+    'to skip TPC unlock (base unlock only).'
+  }
   'Unlock candidates on this map (OFF = fuse/OFF, REC = RECONF):'
   $i = 0
   foreach ($c in $cands) { $i++; Write-Host ("  [{0}] {1}  {2}" -f $i, $c.Spec, $c.Kind) }
-  try { $ans = Read-Host 'Numbers to unlock (comma-separated), a for all, Enter to skip' } catch { $ans = $null }
+  $prompt = 'Numbers to unlock (comma-separated), a = all, 0 = no TPC unlock (base unlock only), Enter = skip'
+
+  try { $ans = Read-Host $prompt } catch { $ans = $null }
   if (-not $ans -or -not $ans.Trim()) {
     'Skipped - tx.ini left unwritten (stick stays on the safe default).'
+    return
+  }
+  if ($ans.Trim() -eq '0') {
+    'Skipped TPC unlock - tx.ini left unwritten (base unlock only).'
+
     return
   }
   $sel = @()
@@ -336,17 +448,17 @@ function Invoke-TpcUnlockAsk($mapLines) {
   'reverts the shadows. Re-run -TpcMapOnly any time to re-check the map.'
 }
 
-# Run ssdiag's read-only deep scan once, extract the TPC/GPC map section
-# (table header -> experimentability verdict, + the trailing OFF = note when
-# present) and save it to \tpc-map.txt on $root. Best effort: no map / no
-# admin just warn; never throws past this function.
+# Run ssdiag's read-only deep scan once, take the TPC/GPC map section
+# (table header -> experimentability verdict, plus the trailing OFF =
+# note when present), and save it to \tpc-map.txt on $root. Best effort:
+# no map / no admin just warns; it never throws past this function.
 function Save-TpcMap($ss, $root) {
   Write-Host "ssdiag        : $ss"
   $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   $prevCol = $env:SSDIAG_COLOR
   try {
-    # pin ssdiag's own colour codes on even into the pipe (its --help:
-    # SSDIAG_COLOR=force) so the saved map keeps the live-scan colours
+    # Keep ssdiag's own colour codes on even in the pipe (its --help:
+    # SSDIAG_COLOR=force) so the saved map keeps the live-scan colours.
     $env:SSDIAG_COLOR = 'force'
     try { $ssOut = & $ss 2>&1 | Out-String } catch { $ssOut = '' }
   } finally {
@@ -390,7 +502,7 @@ $AdaTpcMsg = ('Ada EFI-side tpc_unlock is not supported (loader gate: auto modes
 
 # ---- pinned tool prerequisites (the release zip is resolved per channel) -----
 $Repo = 'physicsdolphin/nv-uefi-unlocker'
-$PinnedTag = 'v2.3.0-rc6'
+$PinnedTag = 'v2.3.0-rc7'
 $Pins = @(
   @{ Name = 'pe-sbat.exe'
      Url = "https://github.com/$Repo/releases/download/v2.3.0-rc1/pe-sbat-x86_64-windows-0.1.0.exe"
@@ -404,12 +516,13 @@ $Pins = @(
 )
 
 # ssdiag for the step 6.6 TPC map snapshot: fetched like the other pinned
-# tools (same dl\ cache + sha256 verification) from the pinned tag's release
-# page, but best-effort - a failed fetch skips the snapshot, never the build.
+# tools (same dl\ cache + sha256 verification) from the pinned tag's
+# release page, but best effort - a failed fetch skips the snapshot,
+# never the build.
 $SsdiagPin = @{
-  Name = 'ssdiag-x86_64-windows-0.9.13.exe'
-  Url = "https://github.com/$Repo/releases/download/$PinnedTag/ssdiag-x86_64-windows-0.9.13.exe"
-  Sha = '12BA7DAC7BBE6BA4884CDCB309C8C839687C47EE6B59AB131CB57F1F86B4DDEA'
+  Name = 'ssdiag-x86_64-windows-0.9.14.exe'
+  Url = "https://github.com/$Repo/releases/download/$PinnedTag/ssdiag-x86_64-windows-0.9.14.exe"
+  Sha = '28173CCEEDC35A68B2794D0096AAD07B82B058E2DC90E999D8DE49C0429A7C0C'
 }
 
 function Get-Pinned($p, $dir) {
@@ -452,11 +565,20 @@ function Get-SsdiagBestEffort($dir) {
 }
 
 # ---- payload variants (-PayloadVariant): sha-pinned experimental assets -------
-# The release payload is the default for every build. These swap in assets from
-# the v2.3.0-rc-ampere-diag diagnostic release (same repo, pinned tag), each
-# sha256-verified and cached like every other tool. The loader reads the fixed
-# name v67-<family>-four-plm.bin, so variants are staged under that name; a
-# rebuild without the flag restores the release payload.
+# The release payload is the default for every build. These swap in
+# assets from the v2.3.0-rc-ampere-diag diagnostic release (same repo,
+# pinned tag), each sha256-verified and cached like every other tool.
+# The loader reads the fixed name v67-<family>-four-plm.bin, so variants
+# are staged under that name; a rebuild without the flag restores the
+# release payload.
+# NOTE (rc6): the old Ada 'feat-reconf' dual-gate payload and its
+# \tx-ada-feat-only.txt marker are RETIRED upstream - the rc6 default
+# Ada payload is already the six-write FEAT+XVE+RECONFIG golden that
+# covers the #369 route, and the rc6 loader no longer recognizes the
+# marker (staging the old dual-gate on an rc6 stick risks failing the
+# new POST-BOOT check), so the entry was removed. tu11x (GTX 16) has no
+# experimental variants either - its release payload is the mainline
+# four-gate golden.
 $PayloadVariantBase = 'https://github.com/physicsdolphin/nv-uefi-unlocker/releases/download/v2.3.0-rc-ampere-diag'
 $PayloadVariants = @{
   ga102 = @{
@@ -490,50 +612,58 @@ $PayloadVariants = @{
       Note      = '328-write aggressive all-gates (TU102/TU104/TU106 only, not TU11x; never combine with \tx-wdata-probe.txt)'
     }
   }
-  ad102 = @{
-    'feat-reconf' = @{
-      CacheName = 'v67-ad102-feat-reconf-open.bin'
-      Url       = "$PayloadVariantBase/v67-ad102-feat-reconf-open.bin"
-      Sha       = '70CCC1CEE0AB39667B08C031C1AE72F3847B74039DE277D13FCFB7BBF6241560'
-      Fnv       = ''
-      Marker    = 'tx-ada-feat-only.txt'
-      MarkerNote = 'keeps the gate open through handoff; pair with -AdaOvr/-AdaOvrStartup'
-      Short     = 'dual-gate payload + marker - the #369 Ada TPC route'
-      Note      = 'dual-gate SS+OVR payload - the #369 Ada TPC route (empty marker keeps RECONFIG open through handoff; pair with -AdaOvr/-AdaOvrStartup)'
-    }
-  }
+  # Ada (ad102): no experimental variants - the rc6 default payload already
+  # carries the #369 route (six-write FEAT+XVE+RECONFIG golden; the old
+  # feat-reconf dual-gate + marker are retired upstream).
+  ad102 = @{}
+  # GTX 16 (tu11x): no experimental variants - the rc6 default is the
+  # mainline four-gate golden (v67-tu11x-four-plm.bin, sha 56e5addb...).
+  tu11x = @{}
 }
 # Display order for the build prompt (hashtables are unordered)
 $PayloadVariantOrder = @{
   ga102 = @('six', 'doors59')
   tu10x = @('doors328')
-  ad102 = @('feat-reconf')
+  ad102 = @()
+  tu11x = @()
 }
 
 function Get-PayloadVariantKey($famRaw) {
-  # family alias -> variant-table key ('ga102'/'tu10x'/'ad102'); $null when
-  # the family does not map (e.g. 'all', or 'localhost' before the stick json
-  # resolved). Shared by the -PayloadVariant flag path and the build prompt.
+  # Family alias -> variant-table key ('ga102'/'tu10x'/'tu11x'/'ad102');
+  # $null when the family does not map (e.g. 'all', or 'localhost' before
+  # the stick json resolved). Shared by the -PayloadVariant flag path and
+  # the build prompt. Upstream routes four families (docs/compatibility.md):
+  #   tu10x = RTX 20     TU102/104/106, TITAN/Quadro RTX, CMP 40/50HX
+  #   tu11x = GTX 16     TU116/117, CMP 30HX (mainline since v2.3.0-rc6)
+  #   ga102 = RTX 30     GA102/104/106 (family asset label - not GA102-only)
+  #   ad102 = RTX 40     AD102/103/104/106/107 (same: family label)
+  # One payload serves every die of a family - the loader reads the real
+  # die id (PMC_BOOT_0) at boot and adapts; the family names are
+  # upstream's asset labels, not per-die restrictions.
   switch -Regex (([string]$famRaw).ToLower()) {
-    '^(ga102|ga10x|ampere|30)$' { return 'ga102' }
-    '^(tu10x|tu1x|turing|20)$'  { return 'tu10x' }
-    '^(ad102|ad10x|ada|40)$'    { return 'ad102' }
+    '^(ga102|ga10x|ampere|30)$'  { return 'ga102' }
+    '^(tu10x|turing|20)$'        { return 'tu10x' }
+    '^(tu11x|gtx16|16)$'         { return 'tu11x' }
+    '^(ad102|ad10x|ada|40)$'     { return 'ad102' }
   }
   return $null
 }
 
 function Get-PayloadVariantSpec($famRaw, $variant) {
-  # Normalizes a family alias to a variant-table key and validates the variant
-  # name. Returns the spec hashtable (with Key + Name + StickName added), or
-  # $null when no variant is requested. Fails clearly on unmappable families
-  # ('all', 'localhost' before the maker resolved) or on a variant not valid
-  # for the resolved family.
+  # Normalizes a family alias to a variant-table key and checks the
+  # variant name. Returns the spec hashtable (with Key + Name + StickName
+  # added), or $null when no variant is asked for. Fails clearly on
+  # unmappable families ('all', 'localhost' before the maker resolved) or
+  # on a variant that is not valid for the resolved family.
   if (-not $variant) { return $null }
   $key = Get-PayloadVariantKey $famRaw
   if (-not $key) {
-    Fail "-PayloadVariant: family '$famRaw' does not map to a payload variant - pass -Family ga102 / tu10x / ad102 (or the aliases 30 / 40 / 20), or -Family localhost once the stick json is resolved"
+    Fail "-PayloadVariant: family '$famRaw' does not map to a payload variant - pass -Family ga102 / tu10x / tu11x / ad102 (or the aliases 30 / 20 / 16 / 40), or -Family localhost once the stick json is resolved"
   }
   $tbl = $PayloadVariants[$key]
+  if ($tbl.Count -eq 0) {
+    Fail "-PayloadVariant: $key has no experimental payload variants upstream - the release payload is the only option (omit the flag)"
+  }
   $vname = $variant.ToLower()
   if (-not $tbl.ContainsKey($vname)) {
     Fail "-PayloadVariant '$variant' does not exist for $key. Valid: $($tbl.Keys -join ', ') (or omit it for the default release payload)"
@@ -547,26 +677,41 @@ function Get-PayloadVariantSpec($famRaw, $variant) {
 
 function Invoke-PayloadVariantAsk($famRaw) {
   # The plain-build offer (step 3.5): a numbered list of this family's
-  # variants; Enter (or unparsable input) keeps the release payload - same
-  # forgiving style as the TPC pick. All display goes through Write-Host so
-  # the return value is the spec hashtable (or $null) ONLY. Console runs
-  # only; the caller gates on that. Unmappable families ('all', unresolved
-  # 'localhost') get a one-line note and no offer.
+  # variants; Enter (or unparsable input) keeps the release payload - the
+  # same forgiving style as the TPC pick. All display goes through
+  # Write-Host, so the return value is the spec hashtable (or $null)
+  # ONLY. Console runs only; the caller gates on that. Unmappable
+  # families ('all', unresolved 'localhost') get a one-line note and no
+  # offer. 0 = no TPC payload (release default) on every family. Ampere
+  # (ga102): an extra note marks the variants diagnostic (TPC recovery
+  # is fused off in tested samples).
   $key = Get-PayloadVariantKey $famRaw
   if (-not $key) {
     Write-Host "no payload options for family '$famRaw' - keeping the release payload"
     return $null
   }
   $order = $PayloadVariantOrder[$key]
+  if ($order.Count -eq 0) {
+    Write-Host "no experimental payload variants for $key - the release payload is the only option"
+    return $null
+  }
   Write-Host ''
+  if ($key -eq 'ga102') {
+    Write-Host 'Ampere note: these variants are diagnostic. TPC recovery is fused off'
+    Write-Host 'in tested GA10x samples (issue #404). Answer 0 or Enter to keep the'
+    Write-Host 'release payload (base unlock, no TPC variant).'
+  }
   Write-Host "$key payload options (detected family; Enter = keep the release default):"
   for ($i = 0; $i -lt $order.Count; $i++) {
     Write-Host ("  {0}) {1,-12} - {2}" -f ($i + 1), $order[$i], $PayloadVariants[$key][$order[$i]].Short)
   }
   $ans = $null
-  try { $ans = Read-Host 'Payload variant [number, Enter = release default]' } catch { $ans = $null }
+  $prompt = 'Pick: number = stage that variant, 0 or Enter = no TPC payload (release default)'
+
+  try { $ans = Read-Host $prompt } catch { $ans = $null }
   if (-not $ans -or -not $ans.Trim()) { return $null }
   $ans = $ans.Trim().ToLower()
+  if ($ans -eq '0') { return $null }
   if ($ans -match '^([0-9]+)$') {
     $n = [int]$ans
     if ($n -ge 1 -and $n -le $order.Count) {
@@ -582,9 +727,42 @@ function Invoke-PayloadVariantAsk($famRaw) {
   return $null
 }
 
+# ---- auto-run marker (\i_know_what_i_am_doing.txt) ----------------------------
+# The loader's auto-run toggle: an empty stick-root file read at boot.
+# Present -> the GPU transaction auto-runs after a 5s countdown (any key
+# aborts). Absent -> the loader waits up to 30s for Space/Enter. It does
+# not change the MOK hash (not part of any enrollment). The stick's
+# state always ends up matching the answer: y writes, an explicit n
+# removes an earlier marker, and Enter keeps whatever is already there
+# (Enter means "no preference", not "remove my marker").
+function Set-AutoRunMarker($root) {
+  [System.IO.File]::WriteAllText((Join-Path $root 'i_know_what_i_am_doing.txt'), '', (New-Object System.Text.UTF8Encoding($false)))
+  'auto-run         : \i_know_what_i_am_doing.txt written - loader auto-runs at'
+  '                   every boot (5s countdown, any key aborts). Remove: delete'
+  '                   that file from the stick.'
+}
+
+function Invoke-AutoRunAsk($root) {
+  # Console-only y/N; the caller gates on that (same pattern as the TPC
+  # ask). No marker + no/Enter: stay silent (default state, nothing changes).
+  $marker = Join-Path $root 'i_know_what_i_am_doing.txt'
+  ''
+  try { $ans = Read-Host 'Skip the 30s boot confirmation? The stick will auto-run the unlock at every boot (any key still aborts). [y/N]' } catch { $ans = $null }
+  if ($ans -match '^[yY]') {
+    Set-AutoRunMarker $root
+  } elseif ($ans -match '^[nN]' -and (Test-Path $marker)) {
+    Remove-Item $marker -Force
+    'auto-run         : \i_know_what_i_am_doing.txt removed - the stick keeps the'
+    '                   30s boot confirmation.'
+  } elseif (Test-Path $marker) {
+    'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept;'
+    '                   answer n to remove it, or y to re-arm).'
+  }
+}
+
 # ---- -TpcMapOnly: run just the ssdiag TPC/GPC snapshot, then exit -------------
-# This is what the elevated window launched from step 6.6 re-runs; it can also
-# be called directly: build-stick.ps1 -TpcMapOnly [-Ssdiag PATH] [-Root X:\]
+# This is what the elevated window launched from step 6.6 re-runs; it can
+# also be called directly: build-stick.ps1 -TpcMapOnly [-Ssdiag PATH] [-Root X:\]
 if ($TpcMapOnly) {
   $ss = $Ssdiag
   if (-not $ss) { $ss = Get-SsdiagBestEffort (Join-Path $Work 'dl') }
@@ -594,11 +772,12 @@ if ($TpcMapOnly) {
 }
 
 # ---- -AdaOvr: Ada in-OS TPC override shortcut --------------------------------
-# Runs the documented in-OS step - ssdiag --ovr-race --sync-wpr --select <devid> -
-# without a full build. This cannot be folded into the build itself: the builder
-# runs BEFORE the stick boot, and the race needs the RECONFIG-open state the
-# loader applies at boot. Flow: build the stick, boot it into Windows, then run
-# this once per boot. Relaunches elevated when needed (one UAC prompt).
+# Runs the documented in-OS step - ssdiag --ovr-race --sync-wpr --select
+# <devid> - without a full build. This cannot be folded into the build
+# itself: the builder runs BEFORE the stick boot, and the race needs the
+# RECONFIG-open state the loader applies at boot. Flow: build the stick,
+# boot it into Windows, then run this once per boot. Relaunches elevated
+# when needed (one UAC prompt).
 if ($AdaOvr) {
   $famOvr = Get-ResolvedFamily
   if ($famOvr -notlike 'ad*') {
@@ -724,9 +903,9 @@ if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
   Fail 'tar.exe not found. Windows 10 1803+ ships it; without it the shim deb cannot be unpacked.'
 }
 if ($TpcUnlock -and $Family.ToLower() -like 'ad*') {
-  # warn, don't Fail: the stick is still needed on Ada (base unlock + the
-  # RECONFIG-open state the in-OS TPC route rides on); the end-of-build note
-  # carries the full recipe
+  # Warn, do not Fail: the stick is still needed on Ada (base unlock + the
+  # RECONFIG-open state the in-OS TPC route rides on); the end-of-build
+  # note carries the full recipe.
   Write-Host "WARNING: $AdaTpcMsg" -ForegroundColor Yellow
 }
 foreach ($d in @($Work, (Join-Path $Work 'dl'), (Join-Path $Work 'rel'), (Join-Path $Work 'shim'), (Join-Path $Work 'out'))) {
@@ -767,8 +946,9 @@ if ($buildTag -ne $PinnedTag) {
 }
 $rel = $releases | Where-Object { $_.tag_name -eq $buildTag } | Select-Object -First 1
 if (-not $rel -and ($buildTag -eq $PinnedTag -or $Tag)) {
-  # pinned/explicit tags resolve by direct lookup: the build must not depend on
-  # the tag still being among the 20 newest releases (or on the listing call)
+  # Pinned/explicit tags resolve by direct lookup: the build must not
+  # depend on the tag still being among the 20 newest releases (or on the
+  # listing call).
   try {
     $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/$([uri]::EscapeDataString($buildTag))" -UseBasicParsing -Headers @{'User-Agent' = 'nvuu-builder' }
   } catch { $rel = $null }
@@ -815,13 +995,13 @@ Step "2/6  extract release zip + shim deb"
 Expand-Archive -LiteralPath $zipPath -DestinationPath (Join-Path $Work 'rel') -Force
 $maker = Join-Path $Work 'rel\make-usbroot.ps1'
 if (-not (Test-Path $maker)) { Fail "release zip did not contain make-usbroot.ps1" }
-# Upstream guard (PS 5.1 root-path quirk): on some systems New-Item -ItemType
-# Directory rejects bare drive roots ("E:\" AND "E:" both -> "The path is not
-# of a legal form"), which kills the maker's pre-create of $Out (upstream issue
-# #195 trimmed the backslash but New-Item on the bare root can still fail).
-# Patch that one line in the extracted copy to skip directories that already
-# exist. Applied after the sha256 gate; re-applied on every run (extract is
-# -Force). BOM-preserving UTF-8 rewrite.
+# Upstream guard (PS 5.1 root-path quirk): on some systems New-Item
+# -ItemType Directory rejects bare drive roots ("E:\" AND "E:" both ->
+# "The path is not of a legal form"), which kills the maker's pre-create
+# of $Out (upstream issue #195 trimmed the backslash but New-Item on the
+# bare root can still fail). Patch that one line in the extracted copy to
+# skip directories that already exist. Applied after the sha256 gate;
+# re-applied on every run (extract is -Force). BOM-preserving UTF-8 rewrite.
 $mkBad = 'New-Item -ItemType Directory -Force -Path $mkdirWork, $mkdirOut | Out-Null'
 $mkGood = 'foreach ($d in @($mkdirWork, $mkdirOut)) { if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }'
 $mkText = [System.IO.File]::ReadAllText($maker)
@@ -836,7 +1016,7 @@ New-Item -ItemType Directory -Path $debDir -Force | Out-Null
 tar -xf $debPath -C $debDir
 $data = Get-ChildItem $debDir -Filter 'data.tar.*' | Select-Object -First 1
 if (-not $data) { Fail 'deb did not contain data.tar.*' }
-# only the shim members matter; other members (apport hooks etc.) can upset bsdtar
+# Only the shim members matter; other members (apport hooks etc.) can upset bsdtar.
 $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 tar -xf $data.FullName -C (Join-Path $Work 'shim') '*usr/lib/shim/*' 2>$null
 $ErrorActionPreference = $prevEAP
@@ -847,10 +1027,11 @@ if (-not ((Test-Path $shimLatest) -and (Test-Path $mmx64))) { Fail "shim files m
 $sig = Get-AuthenticodeSignature $shimLatest
 $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
 if (-not $subj -or $subj -notmatch 'Microsoft') { Fail "shim is not Microsoft-signed (subject: '$subj') - do not use it" }
-# Status is informational, NOT a gate: the shim carries a UEFI driver-publisher
-# cert that Windows does not anchor for Authenticode, so Get-AuthenticodeSignature
-# typically returns UnknownError even on a pristine MS-signed shim (verified on a
-# known-good build). The sha256 pin on the deb + the subject match are the gates.
+# Status is informational, NOT a gate: the shim carries a UEFI
+# driver-publisher cert that Windows does not anchor for Authenticode, so
+# Get-AuthenticodeSignature typically returns UnknownError even on a
+# pristine MS-signed shim (verified on a known-good build). The sha256
+# pin on the deb + the subject match are the gates.
 "shim signer : $subj  (status $($sig.Status))"
 "shim sha256 : $((Get-FileHash $shimLatest -Algorithm SHA256).Hash)"
 
@@ -861,11 +1042,12 @@ $loader = Join-Path $Root 'EFI\BOOT\BOOTX64.EFI'
 if (-not (Test-Path $loader)) { Fail "maker did not produce $loader" }
 
 # ---- 3.5 payload variant: -PayloadVariant flag, or a plain-build prompt --------
-# Runs AFTER the maker (which re-stages the release payload every build) and
-# before tx.ini/Route B, so the variant always wins. Staged under the loader's
-# fixed payload name; rebuilding without choosing one restores the release
-# payload. -PayloadVariant skips the prompt; console runs get the prompt,
-# scripted runs (redirected stdin) stay silent and keep the default.
+# Runs AFTER the maker (which re-stages the release payload every build)
+# and before tx.ini/Route B, so the variant always wins. Staged under the
+# loader's fixed payload name; rebuilding without choosing one restores
+# the release payload. -PayloadVariant skips the prompt; console runs get
+# the prompt, scripted runs (redirected stdin) stay silent and keep the
+# default.
 $pvFam = Get-ResolvedFamily
 $pvSpec = $null
 if ($PayloadVariant) {
@@ -883,39 +1065,64 @@ if ($pvSpec) {
   if ($pvHash -ne $pvSpec.Sha) { Fail "staged payload sha256 mismatch: $pvHash" }
   "staged         : $($pvSpec.StickName)  sha256 $($pvHash.Substring(0, 16))..."
   "variant        : $($pvSpec.Note)"
-  if ($pvSpec.Marker) {
-    [System.IO.File]::WriteAllText((Join-Path $Root $pvSpec.Marker), '', (New-Object System.Text.UTF8Encoding($false)))
-    "marker         : created empty $($pvSpec.Marker) ($($pvSpec.MarkerNote))"
-  }
   if ($pvSpec.Fnv) { "boot warning     : expect 'PROVENANCE MISMATCH fnv1a32=$($pvSpec.Fnv)' - expected, the loader continues" }
   else { 'boot warning     : expect a PROVENANCE MISMATCH warning (custom payload) - the loader continues' }
   'note           : rebuilding without a variant restores the release payload.'
 }
 
-# ---- 4. optional TPC unlock (tx.ini; AFTER the maker, which clears it) -------
-Step "4/6  TPC unlock config"
+# ---- 4. optional TPC/GPC unlock (tx.ini; AFTER the maker, which clears it) ---
+Step "4/6  TPC/GPC unlock config"
+# -GpcUnlock gate (rc7, Turing-only): validate early so a wrong family or
+# a bad spec fails before anything is written. Get-ResolvedFamily needs
+# the maker's json for -Family localhost, so the check lives here
+# (post-maker), like the ga102 auto-mode refusal below.
+$gpcSpec = ''
+if ($GpcUnlock) {
+  $famNow = Get-ResolvedFamily
+  if ($famNow -notlike 'tu*') {
+    Fail "-GpcUnlock is Turing-only (rc7, issue #415): family '$famNow' does not support gpc_unlock - drop the flag (GA10x is blocked by SECURE_FUSE_RESENSE_DISABLE; Ada/Blackwell differ architecturally)"
+  }
+  $gpcSpec = $GpcUnlock.Trim().ToLower()
+  if ($gpcSpec -notmatch '^(all-off|gpc\d+(,gpc\d+)*)$') {
+    Fail "-GpcUnlock: '$GpcUnlock' not understood - use all-off or an explicit list like GPC0,GPC2"
+  }
+}
 if (-not $TpcUnlock) {
-  'off for now - after the TPC map snapshot (6.6) the builder offers an'
-  'interactive pick from the map''s OFF/REC cells in console runs.'
+  if (-not $gpcSpec) {
+    'TPC unlock: off for now. After the TPC map snapshot (6.6), the builder'
+    'offers an interactive pick from the map''s OFF/REC cells in console runs.'
+    'The pick offers 0 = no TPC unlock (base unlock only) on every family.'
+  } else {
+    # -GpcUnlock without -TpcUnlock: write the standard rc7 pairing (the
+    # TPC layer must cover the revived GPCs or the loader rolls back
+    # GpcWithoutTpc).
+    $txPath = Join-Path $Root 'tx.ini'
+    if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
+    Set-Content -Path $txPath -Value "gpc_unlock = $gpcSpec`ntpc_unlock = all-off`n" -Encoding ascii -NoNewline
+    "tx.ini armed: gpc_unlock = $gpcSpec + tpc_unlock = all-off (family: $(Get-ResolvedFamily))"
+    'Standard rc7 pairing. Takes effect on the next stick boot; power cycle reverts.'
+  }
 } else {
-  # with -Family localhost the maker resolved the real family into nvuu-stick.json;
-  # gate on that, not on the literal word 'localhost'
+  # With -Family localhost the maker resolved the real family into
+  # nvuu-stick.json; gate on that, not on the literal word 'localhost'.
   $fam = Get-ResolvedFamily; $spec = $TpcUnlock.Trim()
   if ($spec -match '^(all\+def|all-off\+def|all)$') { $spec = 'all-off-def' }
   if ($fam -like '*ga102*' -and $spec -match '^(all-off|all-off-def)$') {
     Fail 'ga102 refuses auto TPC modes (zero writes). Use an explicit position, e.g. -TpcUnlock GPC0.TPC0'
   }
   if ($fam -like 'ad*') {
-    # the loader refuses EFI-side tpc_unlock on Ada (zero writes), so a tx.ini
-    # here would be dead weight - warn instead, write nothing, and let the
-    # end-of-build note carry the working in-OS route
+    # The loader refuses EFI-side tpc_unlock on Ada (zero writes), so a
+    # tx.ini here would be dead weight - warn instead, write nothing, and
+    # let the end-of-build note carry the working in-OS route.
     Write-Host "WARNING: $AdaTpcMsg" -ForegroundColor Yellow
     Write-Host '         tx.ini NOT written - Ada TPC recovery runs in-OS after stick boot (see note at end).' -ForegroundColor Yellow
   } else {
     $txPath = Join-Path $Root 'tx.ini'
     if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
-    Set-Content -Path $txPath -Value "tpc_unlock = $spec`n" -Encoding ascii -NoNewline
-    "tx.ini armed: tpc_unlock = $spec (family: $fam)"
+    $txVal = if ($gpcSpec) { "gpc_unlock = $gpcSpec`ntpc_unlock = $spec`n" } else { "tpc_unlock = $spec`n" }
+    Set-Content -Path $txPath -Value $txVal -Encoding ascii -NoNewline
+    if ($gpcSpec) { "tx.ini armed: gpc_unlock = $gpcSpec + tpc_unlock = $spec (family: $fam)" }
+    else { "tx.ini armed: tpc_unlock = $spec (family: $fam)" }
   }
 }
 
@@ -929,8 +1136,8 @@ Step "6/6  enroll marker + summary"
 $marker = Join-Path $Root 'MOK_ENROLL_THIS_FILE_FROM_HASH.efi'
 $booted = Join-Path $Root 'EFI\BOOT\grubx64.efi'
 if (-not (Test-Path $booted)) { Fail "staging did not produce $booted" }
-# drop the unsigned-shim backups the stager leaves behind (firmware never boots
-# them, but a fresh stick should not carry a second 1.9MB shim around)
+# Drop the unsigned-shim backups the stager leaves behind (firmware never
+# boots them, but a fresh stick should not carry a second 1.9MB shim around).
 Get-ChildItem (Join-Path $Root 'EFI\BOOT') -Filter '*.bak-*' -ErrorAction SilentlyContinue | Remove-Item -Force
 Copy-Item $booted $marker -Force
 $h1 = (Get-FileHash $booted -Algorithm SHA256).Hash
@@ -940,10 +1147,11 @@ if ($h1 -ne (Get-FileHash $marker -Algorithm SHA256).Hash) { Fail 'marker byte-m
 "mmx64.efi            : $((Get-FileHash (Join-Path $Root 'EFI\BOOT\mmx64.efi') -Algorithm SHA256).Hash)"
 
 # ---- 6.5 volume label (cosmetic; FAT32 roots only) ---------------------------
-# Name the stick NV-UNLOCK so it is recognisable in Explorer and in firmware
-# boot menus. The volume label is NOT part of any MOK hash, so this can never
-# affect enrollment. Only FAT32 roots are renamed (11-char limit; an NTFS temp
-# root used for testing must not be touched). Failure = warning, never fatal.
+# Name the stick NV-UNLOCK so it is recognisable in Explorer and in
+# firmware boot menus. The volume label is NOT part of any MOK hash, so
+# this can never affect enrollment. Only FAT32 roots are renamed (11-char
+# limit; an NTFS temp root used for testing must not be touched). Failure
+# is a warning, never fatal.
 if ($Label) {
   if ($Label.Length -gt 11) { $Label = $Label.Substring(0, 11) }  # FAT32 label limit
   $drv = $null
@@ -970,14 +1178,14 @@ if ($Label) {
 }
 
 # ---- 6.6 TPC map snapshot (ssdiag deep scan; best effort, never fatal) --------
-# Saves the TPC/GPC map section (table header -> experimentability verdict) to
-# \tpc-map.txt on the stick, recording the pre-unlock state next to the build.
-# The deep scan needs admin (it installs the pinned pmxdrv probe driver for the
-# duration and removes it afterwards): already elevated -> run it right here;
-# not elevated -> launch a hidden elevated copy with -TpcMapOnly (one UAC
-# prompt, no lingering window), wait for \tpc-map.txt and print the map here.
-# Declining the prompt, no ssdiag, or no in-scope GPU all just warn - the
-# build stays complete.
+# Saves the TPC/GPC map section (table header -> experimentability
+# verdict) to \tpc-map.txt on the stick, recording the pre-unlock state
+# next to the build. The deep scan needs admin (it installs the pinned
+# pmxdrv probe driver for the duration and removes it afterwards):
+# already elevated -> run it right here; not elevated -> launch a hidden
+# elevated copy with -TpcMapOnly (one UAC prompt, no lingering window),
+# wait for \tpc-map.txt and print the map here. Declining the prompt, no
+# ssdiag, or no in-scope GPU all just warn - the build stays complete.
 Step "6.6 TPC map snapshot (ssdiag, best effort)"
 $mapLines = $null
 $ss = $Ssdiag
@@ -991,17 +1199,18 @@ if (-not $ss) {
     Write-Host 'WARNING: cannot relaunch elevated (script path unknown) - run from an elevated prompt with -File to snapshot' -ForegroundColor Yellow
   } else {
     try {
-      # trailing backslash before a closing quote would escape it on the
-      # command line (E:\ -> E:"), so double it for the child's argument parse
+      # A trailing backslash before a closing quote would escape it on the
+      # command line (E:\ -> E:"), so double it for the child's argument parse.
       $rootQ = $Root
       if ($rootQ.EndsWith('\')) { $rootQ += '\' }
       $mapFile = Join-Path $Root 'tpc-map.txt'
       $t0 = Get-Date
       # Hidden child, no -NoExit: it runs the scan, saves \tpc-map.txt and
-      # exits by itself, so no blue console is left open. -WindowStyle Hidden
-      # is best-effort - where the shell ignores it the window flashes by and
-      # closes on exit. We wait for a FRESH write of the map (a stale file
-      # from an earlier run must not satisfy the wait) and print it here.
+      # exits by itself, so no blue console is left open. -WindowStyle
+      # Hidden is best-effort - where the shell ignores it the window
+      # flashes by and closes on exit. Wait for a FRESH write of the map
+      # (a stale file from an earlier run must not satisfy the wait), then
+      # print it here.
       $snapArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
         '-TpcMapOnly', '-Ssdiag', "`"$ss`"", '-Root', "`"$rootQ`"")
       Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $snapArgs
@@ -1025,9 +1234,10 @@ if (-not $ss) {
     }
   }
 }
-# Ada: not an arming ask (EFI-side tpc_unlock is refused) - just check the map
-# for recoverable RECONFIG cuts and report; runs even with -TpcUnlock given,
-# since that path is refused on Ada anyway. Other families: interactive arming.
+# Ada: not an arming ask (EFI-side tpc_unlock is refused) - just check the
+# map for recoverable RECONFIG cuts and report; runs even with -TpcUnlock
+# given, since that path is refused on Ada anyway. Other families:
+# interactive arming.
 if ((Get-ResolvedFamily) -like 'ad*') {
   if ($mapLines) { Show-AdaTpcCheck $mapLines }
 } elseif (-not $TpcUnlock -and $mapLines -and -not [Console]::IsInputRedirected) {
@@ -1036,26 +1246,26 @@ if ((Get-ResolvedFamily) -like 'ad*') {
   'TPC unlock selection needs a real console - re-run interactively or pass -TpcUnlock SPEC'
 }
 # Ada end-of-build note: state-aware and compact on purpose. The full #369
-# recipe (payload swap, marker, ssdiag command, install/removal) lives in the
-# stick README's "Ada TPC route" section - the console only prints what is
-# still actionable here: nothing when the map found no REC cells (already
-# reported by the map check), otherwise a short pointer ahead of the
-# y/N menu below. No repeating of what the install/menu just handled.
+# recipe (payload swap, marker, ssdiag command, install/removal) lives in
+# the stick README's "Ada TPC route" section - the console only prints
+# what is still actionable here: nothing when the map found no REC cells
+# (already reported by the map check), otherwise a short pointer ahead of
+# the y/N menu below. No repeating of what the install/menu just handled.
 if ((Get-ResolvedFamily) -like 'ad*' -and ($null -eq $script:AdaTpcRecCount -or $script:AdaTpcRecCount -gt 0)) {
   ''
   'Ada TPC recovery is in-OS, not an EFI-side tx.ini: it rides on the stick'
   'boot + the ssdiag logon race (auto-replayed at every logon once installed'
-  'below). Chips whose default payload rejects the recipe need the dual-gate'
-  'payload - the build prompt offers it (pick feat-reconf when it appears);'
-  '-PayloadVariant feat-reconf or the manual swap in the README "Ada TPC'
-  'route" section also work (repo issue #369).'
+  'below). On the pinned rc7 loader the default Ada payload is already the'
+  'six-write FEAT+XVE+RECONFIG golden that carries the #369 recipe - no'
+  'payload swap is needed (the old feat-reconf payload + marker are retired'
+  'upstream). Full recipe: the README "Ada TPC route" section (issue #369).'
 }
-# Ada: ask before anything in-OS runs - two independent y/N questions at the
-# end of a plain build: (1) install the automatic logon race (Ada startup ovr;
-# skipped when already installed), (2) run the race once now. Both launch the
-# matching short-circuit mode elevated (one UAC); nothing executes without a y.
-# Skips entirely when the map check said there is nothing to unlock. Console
-# runs only, like the other asks.
+# Ada: ask before anything in-OS runs - two independent y/N questions at
+# the end of a plain build: (1) install the automatic logon race (Ada
+# startup ovr; skipped when already installed), (2) run the race once now.
+# Both launch the matching short-circuit mode elevated (one UAC); nothing
+# executes without a y. Skips entirely when the map check said there is
+# nothing to unlock. Console runs only, like the other asks.
 if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
   $already = Test-Path (Join-Path $env:ProgramData 'NV-Unlock\ada-ovr.bat')
   if ($null -eq $script:AdaTpcRecCount -or $script:AdaTpcRecCount -gt 0) {
@@ -1085,25 +1295,18 @@ if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
     }
   }
 }
-# Auto-run marker: skip the 30s boot confirmation so the loader auto-runs the
-# transaction at every boot (any key still aborts). -AutoRun writes it without
-# asking; a plain console build offers it (default no); scripted runs stay
-# silent. The marker is an empty stick-root file the loader reads at boot -
-# cosmetic to the MOK hash (not part of any enrollment). Remove by deleting
-# \i_know_what_i_am_doing.txt from the stick.
-$autoRunMarker = Join-Path $Root 'i_know_what_i_am_doing.txt'
-$autoRunWant = $AutoRun
-if (-not $AutoRun -and -not [Console]::IsInputRedirected) {
-  ''
-  try { $arAns = Read-Host 'Skip the 30s boot confirmation? The stick will auto-run the unlock at every boot (any key still aborts). [y/N]' } catch { $arAns = $null }
-  if ($arAns -match '^[yY]') { $autoRunWant = $true }
-}
-if ($autoRunWant) {
-  [System.IO.File]::WriteAllText($autoRunMarker, '', (New-Object System.Text.UTF8Encoding($false)))
-  'auto-run         : \i_know_what_i_am_doing.txt written - loader auto-runs at'
-  '                   every boot (5s, any key aborts). Remove: delete that file.'
-} elseif (Test-Path $autoRunMarker) {
-  'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept).'
+# Auto-run marker decision (functions above): -AutoRun writes without
+# asking; a console build offers y/N (an explicit n removes an earlier
+# marker so the stick matches the answer); scripted runs keep the stick
+# state untouched.
+$autoRunMarkerPath = Join-Path $Root 'i_know_what_i_am_doing.txt'
+if ($AutoRun) {
+  Set-AutoRunMarker $Root
+} elseif (-not [Console]::IsInputRedirected) {
+  Invoke-AutoRunAsk $Root
+} elseif (Test-Path $autoRunMarkerPath) {
+  'auto-run         : \i_know_what_i_am_doing.txt already on the stick (kept;'
+  '                   scripted run - manage it with -AutoRun or at a console).'
 }
 
 ''
