@@ -77,7 +77,7 @@ In a PowerShell window you can also run
 |------|--------------|
 | -TpcUnlock SPEC | Skip the ask and arm SPEC. Turing: all-off is fine. ga102: explicit positions only. Ada: refused, so the builder warns. |
 | -GpcUnlock SPEC | Turing only (rc7): revive whole GPC rows. Use `all-off` or `GPC0,GPC2`. Pairs with `tpc_unlock = all-off` (below). |
-| -TpcMapOnly | Only save the TPC map to `\tpc-map.txt`. |
+| -TpcMapOnly | Only save the TPC map to `\tpc-map.txt`. If ssdiag finds no map, the builder shows its output and keeps the full log at `\ssdiag-last-output.txt`. |
 | -AdaOvr | Run the Ada in-OS race once now. Handles devid and UAC. |
 | -AdaOvrStartup | Install the Ada logon race (no build). See below. |
 | -Family X | Force a family. Default: localhost (auto-detect). |

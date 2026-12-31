@@ -449,7 +449,8 @@ function Invoke-TpcUnlockAsk($mapLines) {
 }
 
 # Run ssdiag's read-only deep scan once, take the TPC/GPC map section
-# (table header -> experimentability verdict, plus the trailing OFF =
+# (table header -> experimentability verdict on Ampere/Ada/Hopper, or ->
+# the family VERDICT line on Turing/Blackwell; plus the trailing OFF =
 # note when present), and save it to \tpc-map.txt on $root. Best effort:
 # no map / no admin just warns; it never throws past this function.
 function Save-TpcMap($ss, $root) {
@@ -466,16 +467,29 @@ function Save-TpcMap($ss, $root) {
     if ($null -eq $prevCol) { Remove-Item Env:SSDIAG_COLOR -ErrorAction SilentlyContinue } else { $env:SSDIAG_COLOR = $prevCol }
   }
   $lines = $ssOut -split "`r?`n"
+  # Anchor matching runs on an ANSI-stripped copy: SSDIAG_COLOR=force keeps
+  # colour codes on even in a pipe, and the stripped copy makes the match
+  # colour-proof either way. The saved section still uses $lines, so
+  # tpc-map.txt keeps the live-scan colours.
+  $plain = @($lines | ForEach-Object { ConvertFrom-Ansi $_ })
   $sIdx = -1
-  for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*TPC0\s+TPC1') { $sIdx = $i; break } }
+  for ($i = 0; $i -lt $plain.Count; $i++) { if ($plain[$i] -match '^\s*TPC0\s+TPC1') { $sIdx = $i; break } }
   $eIdx = -1
   if ($sIdx -ge 0) {
-    for ($i = $sIdx; $i -lt $lines.Count; $i++) {
-      if ($lines[$i] -match '^\s*experimentability:') { $eIdx = $i; break }
+    # Ampere/Ada/Hopper: the section ends at the experimentability verdict.
+    for ($i = $sIdx; $i -lt $plain.Count; $i++) {
+      if ($plain[$i] -match '^\s*experimentability:') { $eIdx = $i; break }
     }
     if ($eIdx -lt 0) {
-      for ($i = $sIdx; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^\s*\[PASS\] TPC scan') { $eIdx = $i; break }
+      for ($i = $sIdx; $i -lt $plain.Count; $i++) {
+        if ($plain[$i] -match '^\s*\[(PASS|FAIL)\] TPC scan') { $eIdx = $i; break }
+      }
+    }
+    # Turing (and Blackwell): no experimentability line - the map section
+    # ends at the family verdict line after the matrix.
+    if ($eIdx -lt 0) {
+      for ($i = $sIdx; $i -lt $plain.Count; $i++) {
+        if ($plain[$i] -match '^\s*VERDICT \[') { $eIdx = $i; break }
       }
     }
   }
@@ -490,7 +504,19 @@ function Save-TpcMap($ss, $root) {
   } elseif ($ssOut -match 'admin required') {
     Write-Host 'WARNING: ssdiag deep scan needs an elevated prompt - TPC map snapshot skipped' -ForegroundColor Yellow
   } else {
-    Write-Host 'WARNING: ssdiag produced no TPC map section (no in-scope GPU?) - snapshot skipped' -ForegroundColor Yellow
+    Write-Host 'WARNING: ssdiag produced no TPC map section - snapshot skipped' -ForegroundColor Yellow
+    # Best-effort diagnostics: echo ssdiag's last non-empty lines (ANSI
+    # stripped) and keep the full output beside the stick, so the real
+    # reason is visible - a driver/permission error, an unknown die,
+    # "BAR0 LOST", or simply no NVIDIA card - not a blind guess.
+    $plainLines = @($lines | ForEach-Object { ConvertFrom-Ansi $_ })
+    $tail = @($plainLines | Where-Object { $_.Trim() } | Select-Object -Last 15)
+    foreach ($t in $tail) { Write-Host "  $t" }
+    try {
+      $diagPath = Join-Path $root 'ssdiag-last-output.txt'
+      [System.IO.File]::WriteAllText($diagPath, $ssOut, (New-Object System.Text.UTF8Encoding($false)))
+      Write-Host "full ssdiag output kept: $diagPath"
+    } catch { }
   }
 }
 
@@ -1244,15 +1270,25 @@ if (-not $ss) {
       'elevated snapshot launched (accept the UAC prompt) - waiting for the'
       'ssdiag deep scan to finish (up to 120s)...'
       $fresh = $null
+      # The child keeps the full ssdiag output when the scan finds no map;
+      # a FRESH copy of that file means it already failed - stop waiting and
+      # show the reason instead of burning the whole 120s.
+      $failFile = Join-Path $Root 'ssdiag-last-output.txt'
       for ($w = 0; $w -lt 120; $w++) {
         Start-Sleep -Seconds 1
         if ((Test-Path $mapFile) -and ((Get-Item $mapFile).LastWriteTime -ge $t0)) { $fresh = $mapFile; break }
+        if ((Test-Path $failFile) -and ((Get-Item $failFile).LastWriteTime -ge $t0)) { break }
       }
       if ($fresh) {
         ''
         'TPC map (from the elevated scan; also saved to \tpc-map.txt):'
         $mapLines = @(Get-Content $fresh)
         foreach ($ml in $mapLines) { Write-MapText $ml }
+      } elseif ((Test-Path $failFile) -and ((Get-Item $failFile).LastWriteTime -ge $t0)) {
+        Write-Host 'WARNING: the elevated scan found no TPC map - ssdiag said:' -ForegroundColor Yellow
+        $failLines = @(Get-Content $failFile | ForEach-Object { ConvertFrom-Ansi $_ } | Where-Object { $_.Trim() } | Select-Object -Last 15)
+        foreach ($fl in $failLines) { Write-Host "  $fl" }
+        Write-Host "full ssdiag output kept: $failFile"
       } else {
         Write-Host 'WARNING: no fresh \tpc-map.txt within 120s - the elevated scan may have failed; re-run from an elevated prompt: powershell -File build-stick.ps1 -TpcMapOnly' -ForegroundColor Yellow
       }
