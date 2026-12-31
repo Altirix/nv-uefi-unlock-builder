@@ -48,7 +48,9 @@ powershell -ExecutionPolicy Bypass -File .\build-stick.ps1
 
 The builder builds the stick. It asks what you want: TPC picks; on Ada,
 whether to install the logon race and whether to run it now. Then it
-prints the enrollment steps below.
+prints the enrollment steps below. At the end it asks whether to
+restart into UEFI setup now or later. It never restarts without your
+choice.
 
 In a PowerShell window you can also run
 `Set-ExecutionPolicy -Scope Process Bypass -Force`, then
@@ -213,9 +215,6 @@ toolchain (the builder warns).
   applies the patch after the sha256 gate and re-applies it every run.
   It is harmless elsewhere.
 
-## One more thing
+## 
 
 ![Unlock your silicon](unlock-your-silicon.png)
-
-That is the goal: a full-die unlock, read back and verified. The image
-file `unlock-your-silicon.png` sits next to this README.

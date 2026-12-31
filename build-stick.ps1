@@ -1379,3 +1379,43 @@ if ($AutoRun) {
 '  4. Set one-time password -> reboot -> Enroll MOK -> password.'
 '  5. Loader: Space/Enter within 30s to run the transaction.'
 'NOTE: hash enrollment is per-build; re-running this builder needs a fresh enrollment.'
+
+# ---- Reboot offer (end of a successful build) --------------------------------
+# The next step is booting the stick. Offer a restart; never restart
+# without an explicit choice. 1 = straight into UEFI/firmware setup
+# (pick the stick there); Enter = later. A plain restart only boots
+# Windows, so it is not offered. Scripted runs (redirected stdin) skip
+# the ask. The firmware restart needs admin; the builder elevates it
+# (one UAC prompt) if needed.
+function Invoke-RebootAsk {
+  # Pure choice: returns 'fw' or $null (later). The caller runs it.
+  Write-Host ''
+  Write-Host 'Build done. Reboot into UEFI/firmware setup now?'
+  Write-Host '  1 = restart into UEFI/firmware setup (pick the stick there)'
+  $ans = $null
+  try { $ans = Read-Host '1, or Enter = later' } catch { $ans = $null }
+  if (-not $ans) { return $null }
+  $ans = $ans.Trim()
+  if ($ans -eq '1') { return 'fw' }
+  Write-Host "ignoring '$ans' - staying on" -ForegroundColor Yellow
+  return $null
+}
+
+if (-not [Console]::IsInputRedirected) {
+  $rebootChoice = Invoke-RebootAsk
+  if ($rebootChoice) {
+    $shutdownArgs = @('/r', '/fw', '/t', '0')
+    try {
+      if (Test-Admin) {
+        Start-Process shutdown -ArgumentList $shutdownArgs
+      } else {
+        # Firmware restart needs admin: elevate (one UAC prompt).
+        Start-Process shutdown -ArgumentList $shutdownArgs -Verb RunAs
+      }
+      Write-Host 'restarting now...'
+    } catch {
+      Write-Host "could not restart ($($_.Exception.Message))." -ForegroundColor Yellow
+      Write-Host 'do it manually: shutdown /r /fw /t 0 (UEFI setup) or shutdown /r /t 0'
+    }
+  }
+}
