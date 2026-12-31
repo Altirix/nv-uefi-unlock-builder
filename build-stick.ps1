@@ -47,8 +47,8 @@
 #   --ovr-race route). Writes are volatile shadows; a power cycle
 #   reverts them. tx.ini never changes the MOK hash (the loader binary
 #   is unchanged).
-#   The Quadro override is ON by default for 20/30/40 series (rc6
-#   reverse gate). Opt out with quadro = false in tx.ini, or a
+#   The Quadro override is ON by default for 20/30/40 series (reverse
+#   gate, since rc6). Opt out with quadro = false in tx.ini, or a
 #   \tx-no-quadro.txt marker.
 #
 # Optional: -GpcUnlock SPEC    Turing only (rc7, issue #415): revive
@@ -633,11 +633,11 @@ function Get-TuringHelperBestEffort($dir) {
 # The loader reads the fixed name v67-<family>-four-plm.bin, so variants
 # are staged under that name; a rebuild without the flag restores the
 # release payload.
-# NOTE (rc6): the old Ada 'feat-reconf' dual-gate payload and its
-# \tx-ada-feat-only.txt marker are RETIRED upstream - the rc6 default
-# Ada payload is already the six-write FEAT+XVE+RECONFIG golden that
-# covers the #369 route, and the rc6 loader no longer recognizes the
-# marker (staging the old dual-gate on an rc6 stick risks failing the
+# NOTE (since rc6): the old Ada 'feat-reconf' dual-gate payload and its
+# \tx-ada-feat-only.txt marker are RETIRED upstream - the pinned rc7
+# default Ada payload is already the six-write FEAT+XVE+RECONFIG golden
+# that covers the #369 route, and rc6+ loaders no longer recognize the
+# marker (staging the old dual-gate on a current stick risks failing the
 # new POST-BOOT check), so the entry was removed. tu11x (GTX 16) has no
 # experimental variants either - its release payload is the mainline
 # four-gate golden.
@@ -674,12 +674,12 @@ $PayloadVariants = @{
       Note      = '328-write aggressive all-gates (TU102/TU104/TU106 only, not TU11x; never combine with \tx-wdata-probe.txt)'
     }
   }
-  # Ada (ad102): no experimental variants - the rc6 default payload already
+  # Ada (ad102): no experimental variants - the rc7 default payload already
   # carries the #369 route (six-write FEAT+XVE+RECONFIG golden; the old
   # feat-reconf dual-gate + marker are retired upstream).
   ad102 = @{}
-  # GTX 16 (tu11x): no experimental variants - the rc6 default is the
-  # mainline four-gate golden (v67-tu11x-four-plm.bin, sha 56e5addb...).
+  # GTX 16 (tu11x): no experimental variants - the rc7 default is the
+  # mainline four-gate golden (v67-tu11x-four-plm.bin).
   tu11x = @{}
 }
 # Display order for the build prompt (hashtables are unordered)

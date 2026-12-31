@@ -143,10 +143,10 @@ documented) and continue.
 | ga102 | `six` | ampere-diag six-write. Opens FEAT/D0/D8/E0 and probes 0x821058. First attempt; same role as the default. |
 | ga102 | `doors59` | 59-write all-gates fallback. Use it when `loader.log` shows `TPC-EDIT: CHECK FAILED preflight`. The GA102 chain is simulation-validated; the grammar is field-proven on GA106. |
 | tu10x | `doors328` | 328-write aggressive all-gates. TU102/TU104/TU106 only. Never use with `\tx-wdata-probe.txt`. |
-| tu11x | - | None upstream. The rc6 release payload is the mainline four-gate golden. |
-| ad102 | - | None. The rc6 default Ada payload is the six-write FEAT+XVE+RECONFIG golden; it covers #369. The old `feat-reconf` dual-gate + marker are retired upstream. |
+| tu11x | - | None upstream. The pinned rc7 payload is the mainline four-gate golden. |
+| ad102 | - | None. The pinned rc7 default Ada payload is the six-write FEAT+XVE+RECONFIG golden; it covers #369. The old `feat-reconf` dual-gate + marker are retired upstream. |
 
-Quadro note (rc6): the Quadro override is ON by default for 20/30/40
+Quadro note (since rc6): the Quadro override is ON by default for 20/30/40
 series (reverse gate). To opt out, set `quadro = false` in `\tx.ini` or
 put a `\tx-no-quadro.txt` marker on the stick.
 
@@ -169,11 +169,11 @@ Ada refuses EFI-side tpc_unlock. TPC recovery happens in the OS:
   stick boot, verify via ada-ovr.log.
 - Removal (all three): `schtasks /Delete /TN "NV-Unlock AdaOvr" /F`,
   delete `C:\ProgramData\NV-Unlock`, delete the startup-folder bat.
-- Payload: on the pinned rc6 loader, the default Ada payload
+- Payload: on the pinned rc7 loader, the default Ada payload
   (v67-ad102-four-plm.bin) is the six-write FEAT+XVE+RECONFIG golden
   that carries this recipe. No payload swap needed. The old
   `feat-reconf` dual-gate payload + `\tx-ada-feat-only.txt` marker are
-  retired upstream: the rc6 loader no longer knows the marker, and the
+  retired upstream: rc6+ loaders no longer know the marker, and the
   legacy four-write chain fails the new POST-BOOT check. Linux
   equivalent: `diag-unlock.py --ovr-race`.
 
@@ -212,3 +212,10 @@ toolchain (the builder warns).
   some systems, PS 5.1 rejects bare drive roots in New-Item. The builder
   applies the patch after the sha256 gate and re-applies it every run.
   It is harmless elsewhere.
+
+## One more thing
+
+![Unlock your silicon](unlock-your-silicon.png)
+
+That is the goal: a full-die unlock, read back and verified. The image
+file `unlock-your-silicon.png` sits next to this README.
