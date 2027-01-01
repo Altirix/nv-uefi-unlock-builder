@@ -46,10 +46,16 @@ On the target pc, open the stick folder. Run this command:
 powershell -ExecutionPolicy Bypass -File .\build-stick.ps1
 ```
 
-The builder first checks its target: the build must land on a USB stick
-formatted FAT32 (UEFI firmware only boots FAT32). If it is not, the
-builder stops and prints the exact `format` command to run - formatting
-erases the stick, so back anything you need off it first.
+By default the builder targets the stick it sits on (this file lives on
+the stick). If the script lives elsewhere, it uses the single FAT32 USB
+stick attached; with none or several attached it stops and asks you to
+pass `-Root`. An explicit `-Root` always wins.
+
+The builder first checks its target: the build must land at the **drive
+root** of a USB stick formatted FAT32 (UEFI firmware only boots FAT32,
+and only looks for `\EFI\` at the root). If it is not, the builder
+stops and prints the exact `format` command to run - formatting erases
+the stick, so back anything you need off it first.
 
 The builder builds the stick. It asks what you want: TPC picks; on Ada,
 whether to install the logon race and whether to run it now. Then it
@@ -90,7 +96,7 @@ In a PowerShell window you can also run
 | -Family X | Force a family. Default: localhost (auto-detect). |
 | -Channel stable / prerelease, -Tag vX.Y.Z | Loader version. Default: pinned v2.3.0-rc7 (fully verified). Others: sha256-verified with the release SHA256SUMS. |
 | -Check | Print pinned and latest loader versions. Change nothing. |
-| -Root G:\ | Build to a different volume. |
+| -Root G:\ | Build to a different volume. Default: the stick this script sits on, else the single FAT32 USB stick attached. Must be a drive root (e.g. `E:\`), never a subfolder. |
 | -Work DIR | Download and cache folder. Default: %TEMP%\nvuu-builder. |
 | -Label NAME | Name the built volume. '' skips the rename. |
 | -Ssdiag PATH | Use a different map-snapshot tool. |

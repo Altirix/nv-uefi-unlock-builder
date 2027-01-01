@@ -4,7 +4,9 @@
 # HOW TO USE (on the target pc):
 #   1. Format a USB stick FAT32. Copy this one file onto it.
 #   2. On that pc, run:  powershell -ExecutionPolicy Bypass -File F:\build-stick.ps1
-#      (F:\ = wherever this file lives. It builds the stick it sits on.)
+#      Default target: the stick this script sits on if that is a FAT32
+#      USB stick, else the single FAT32 USB stick attached, else this
+#      script's own folder. -Root X:\ always overrides.
 #   3. The builder downloads everything it needs (nothing is vendored),
 #      checks sha256, builds the stick root for this pc's GPU
 #      (-Family localhost auto-detects), stages the shim + MokManager,
@@ -169,7 +171,11 @@ param(
   [switch]$AdaOvr,
   [switch]$AdaOvrStartup,
   [switch]$AutoRun,
-  [string]$Root      = $PSScriptRoot,
+  # Target stick root. Default ('') = auto-resolved before step 0: the
+  # stick this script sits on if that is a FAT32 USB stick, else the
+  # single FAT32 USB stick attached, else (no stick attached) this
+  # script's own folder. An explicit -Root always wins.
+  [string]$Root      = '',
   [string]$Work      = (Join-Path $env:TEMP 'nvuu-builder')
 )
 $ErrorActionPreference = 'Stop'
@@ -231,6 +237,19 @@ function Get-StickVerdict {
   } catch { }
   if ($vol.DriveType -eq 'Removable') { return $v }
   $v.Verdict = 'usbunknown'; return $v
+}
+
+# The default -Root target: roots of the FAT32 USB sticks attached right
+# now, one "X:\" string per stick. Reuses Get-StickVerdict so detection
+# can never disagree with the gate: only verdict 'ok' is offered (a
+# volume the gate would merely warn about - usbunknown - is never
+# auto-picked; the user confirms that case with an explicit -Root).
+function Get-StickRootCandidates {
+  $roots = @()
+  foreach ($vol in (Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystem -eq 'FAT32' -and $_.DriveLetter })) {
+    if ((Get-StickVerdict "$($vol.DriveLetter):\").Verdict -eq 'ok') { $roots += "$($vol.DriveLetter):\" }
+  }
+  return $roots
 }
 
 # ---- colour handling for the ssdiag map ------------------------------------
@@ -613,7 +632,37 @@ function Save-TpcMap($ss, $root) {
   }
 }
 
-if (-not $Root) { Fail 'no -Root given and script was not run from a file (-File); pass -Root X:\' }
+# Where the stick files go. -Root wins when given. Otherwise: the stick
+# this script sits on when that is a FAT32 USB stick (the documented
+# "builds the stick it sits on" behaviour, and immune to a second stick
+# confusing detection) - a subfolder of that stick is promoted to the
+# volume root, since firmware only boots \EFI\ from there; else the
+# single FAT32 USB stick attached; else this script's own folder when
+# no stick is attached (the gate below then fails closed with format
+# instructions - nothing unbootable is written silently). Multiple
+# attached sticks with the script elsewhere is ambiguous: fail and make
+# the caller choose.
+if (-not $Root) {
+  $scriptVerdict = $null
+  if ($PSScriptRoot) { $scriptVerdict = Get-StickVerdict $PSScriptRoot }
+  if ($scriptVerdict -and $scriptVerdict.Verdict -eq 'ok') {
+    $Root = "$($scriptVerdict.Drive):\"
+    if ("$($scriptVerdict.Drive):" -ne $PSScriptRoot.TrimEnd('\')) {
+      "note         : script folder is a subfolder of the stick - targeting the volume root $Root (firmware only boots \EFI\ at the root)"
+    }
+  } else {
+    $cands = @(Get-StickRootCandidates)
+    if ($cands.Count -eq 1) {
+      $Root = $cands[0]
+    } elseif ($cands.Count -gt 1) {
+      Fail "multiple FAT32 USB sticks are attached ($($cands -join ', ')) - pass -Root X:\ to choose one"
+    } elseif ($PSScriptRoot) {
+      $Root = $PSScriptRoot
+    } else {
+      Fail 'no -Root given, no FAT32 USB stick attached, and the script was not run from a file (-File) - plug the stick in or pass -Root X:\'
+    }
+  }
+}
 $AdaTpcMsg = ('Ada EFI-side tpc_unlock is not supported (loader gate: auto modes are Turing-only;' +
   ' AD107 supports explicit tpc_lock only; GA102 experimental explicit tpc_unlock/tpc_lock only).' +
   ' Ada TPC recovery is the in-OS ssdiag --ovr-race route - the "Ada TPC route"' +
@@ -1019,6 +1068,14 @@ switch ($stick.Verdict) {
   'usbunknown' {
     Write-Host "WARNING: cannot confirm $Root is a USB drive (disk check needs admin) - assuming it is" -ForegroundColor Yellow
   }
+}
+# Volume-root check, only once the verdict says this plausibly IS the
+# stick: firmware only boots \EFI\ at the volume root, so a subfolder
+# target (e.g. an explicit -Root E:\some\folder\) would build an
+# unbootable stick in secret. (After the switch so a plain non-stick
+# folder still gets the accurate notfat/notusb message instead.)
+if (@('ok', 'usbunknown') -contains $stick.Verdict -and $Root -notmatch '^[A-Za-z]:\\?$') {
+  Fail "-Root '$Root' is a subfolder, not a volume root - UEFI firmware only boots \EFI\ from a drive root. Pass the drive root (e.g. E:\) instead."
 }
 if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
   Fail 'tar.exe not found. Windows 10 1803+ ships it; without it the shim deb cannot be unpacked.'
