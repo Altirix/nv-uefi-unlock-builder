@@ -170,6 +170,35 @@ function Test-Admin {
   }
 }
 
+# ---- stick target gate ---------------------------------------------------------
+# UEFI firmware only boots FAT32 volumes, and the boot stick must be a USB
+# drive. Get-StickVerdict classifies -Root; the pre-flight call site turns the
+# non-ok verdicts into a hard stop with format instructions. Verdicts:
+#   ok | notfat | unformatted | notusb | novol | nodrive | usbunknown
+function Get-StickVerdict {
+  param([string]$Root)
+  $v = [pscustomobject]@{ Verdict = 'ok'; Drive = ''; Fs = ''; BusType = '' }
+  if ($Root -notmatch '^([A-Za-z]):') { $v.Verdict = 'nodrive'; return $v }
+  $v.Drive = $Matches[1]
+  $vol = Get-Volume -DriveLetter $v.Drive -ErrorAction SilentlyContinue
+  if (-not $vol) { $v.Verdict = 'novol'; return $v }
+  $v.Fs = [string]$vol.FileSystem
+  if (-not $vol.FileSystem) { $v.Verdict = 'unformatted'; return $v }
+  if ($vol.FileSystem -ne 'FAT32') { $v.Verdict = 'notfat'; return $v }
+  # Best-effort USB check: Get-Disk needs admin, so when it is unavailable
+  # fall back to the volume's DriveType (Removable on flash sticks).
+  try {
+    $pn = (Get-Partition -DriveLetter $v.Drive -ErrorAction Stop).DiskNumber
+    if ($null -ne $pn) {
+      $bt = [string](Get-Disk -Number $pn -ErrorAction Stop).BusType
+      $v.BusType = $bt
+      if ($bt) { if ($bt -ne 'USB') { $v.Verdict = 'notusb' }; return $v }
+    }
+  } catch { }
+  if ($vol.DriveType -eq 'Removable') { return $v }
+  $v.Verdict = 'usbunknown'; return $v
+}
+
 # ---- colour handling for the ssdiag map ------------------------------------
 # ssdiag paints the map with ANSI VT codes on a real console, but it
 # falls back to plain text when its output goes to a pipe. SSDIAG_COLOR=
@@ -935,11 +964,34 @@ Step "0/6  pre-flight"
 "family     : $Family"
 "tpc unlock : $(if ($TpcUnlock) { $TpcUnlock } else { 'off' })"
 "work dir   : $Work"
-if ($Root -match '^([A-Za-z]):') {
-  $vol = Get-Volume -DriveLetter $Matches[1] -ErrorAction SilentlyContinue
-} else { $vol = $null }
-if ($vol -and $vol.FileSystem -and $vol.FileSystem -ne 'FAT32') {
-  Write-Host "WARNING: $Root is $($vol.FileSystem), not FAT32 - firmware may not boot it." -ForegroundColor Yellow
+# Hard gate: the build target must be a FAT32 USB stick - UEFI firmware
+# only boots FAT32, so anything else produces an unbootable stick.
+$stick = Get-StickVerdict $Root
+$fmtCmd = "format $($stick.Drive): /FS: FAT32 /Q"
+switch ($stick.Verdict) {
+  'nodrive' {
+    Fail ("-Root must be a drive letter (e.g. E:\) - got '$Root'. Copy this file" +
+          ' onto the FAT32 USB stick and run it from there, or pass -Root E:\')
+  }
+  'novol' {
+    Fail "drive '$($stick.Drive):' for -Root '$Root' is not a volume Windows can see - plug the stick in and re-run."
+  }
+  'unformatted' {
+    Fail ("$Root is unformatted - UEFI firmware only boots FAT32. Format the stick" +
+          " (this ERASES everything on it):`n  $fmtCmd`nThen re-run this builder." +
+          ' (The command works on sticks over 32 GB, where File Explorer will not offer FAT32.)')
+  }
+  'notfat' {
+    Fail ("$Root is $($stick.Fs), not FAT32 - UEFI firmware only boots FAT32." +
+          " Format the stick (this ERASES everything on it):`n  $fmtCmd`nThen re-run this builder." +
+          ' (The command works on sticks over 32 GB, where File Explorer will not offer FAT32.)')
+  }
+  'notusb' {
+    Fail "-Root '$Root' is not on a USB drive (bus: $($stick.BusType)) - UEFI boots the boot stick over USB. Point -Root at the USB stick and re-run."
+  }
+  'usbunknown' {
+    Write-Host "WARNING: cannot confirm $Root is a USB drive (disk check needs admin) - assuming it is" -ForegroundColor Yellow
+  }
 }
 if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
   Fail 'tar.exe not found. Windows 10 1803+ ships it; without it the shim deb cannot be unpacked.'

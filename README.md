@@ -46,6 +46,11 @@ On the target pc, open the stick folder. Run this command:
 powershell -ExecutionPolicy Bypass -File .\build-stick.ps1
 ```
 
+The builder first checks its target: the build must land on a USB stick
+formatted FAT32 (UEFI firmware only boots FAT32). If it is not, the
+builder stops and prints the exact `format` command to run - formatting
+erases the stick, so back anything you need off it first.
+
 The builder builds the stick. It asks what you want: TPC picks; on Ada,
 whether to install the logon race and whether to run it now. Then it
 prints the enrollment steps below. At the end it asks whether to
@@ -215,6 +220,9 @@ toolchain (the builder warns).
   applies the patch after the sha256 gate and re-applies it every run.
   It is harmless elsewhere.
 
-## 
+## One more thing
 
 ![Unlock your silicon](unlock-your-silicon.png)
+
+That is the goal: a full-die unlock, read back and verified. The image
+file `unlock-your-silicon.png` sits next to this README.
