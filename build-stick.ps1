@@ -134,6 +134,24 @@
 #   asset (not hardcoded). Only v2.3.0-rc7 is fully tested with this
 #   builder; anything older than 2.3.0-rcX predates the Route B
 #   toolchain - it warns.
+#
+# FLOW (the console step banners match these):
+#   0/6    pre-flight - stick gate (must be a FAT32 USB stick), tar, work dirs
+#   0.5          - version check / channel resolution (-Check exits here)
+#   1/6          - downloads: pinned tools + release zip, sha256-verified
+#   2/6          - extract release zip + shim deb (+ PS 5.1 maker patch)
+#   3/6          - make-usbroot (upstream maker) -> loader + assets on stick
+#   3.5/6        - payload variant (flag or ask; AFTER the maker so it wins)
+#   4/6          - tx.ini TPC/GPC arming (flag path; the interactive ask
+#                  happens later, after the 6.6 map)
+#   5/6          - Route B staging (shim + MokManager + hash enrollment)
+#   6/6          - enroll marker + byte-match + hashes
+#   6.5          - volume label (cosmetic, FAT32 only)
+#   6.6          - TPC map snapshot (ssdiag; relaunches elevated if needed)
+#   then         - TPC pick ask / Ada map check + asks, auto-run marker
+#                  report, next-boot summary, reboot offer
+# Short-circuit modes (-TpcMapOnly / -AdaOvr / -AdaOvrStartup) exit before
+# step 0/6 and never pass the stick gate.
 
 param(
   [string]$Family    = 'localhost',
@@ -159,6 +177,22 @@ $ErrorActionPreference = 'Stop'
 
 function Step($m) { Write-Host ''; Write-Host "=== $m ===" -ForegroundColor Cyan }
 function Fail($m) { Write-Host "ERROR: $m" -ForegroundColor Red; exit 1 }
+
+# Output convention for this script:
+#   - Helpers that RETURN a value (verdict, spec, choice) print everything
+#     with Write-Host and return only the value.
+#   - Display/ask helpers emit plain strings; the top-level script prints
+#     them. Write-TxIni follows this (its note flows to the console).
+#   - Write-Host is otherwise reserved for warnings and colours.
+
+# Argument list for relaunching this builder as a child process (elevated
+# or hidden): always -NoProfile -ExecutionPolicy Bypass -File <self>, then
+# the mode args. Used by the TPC map snapshot and both Ada short-circuits,
+# so "the builder launches itself again" reads the same at every site.
+function New-SelfArgs {
+  param([string[]]$ModeArgs)
+  return @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"") + $ModeArgs
+}
 
 function Test-Admin {
   try {
@@ -263,8 +297,34 @@ function Get-AdaDevId {
         if ($ids -notcontains $id) { $ids += $id }
       }
     }
-  } catch { }
+  } catch {
+    # Surface the real reason (WMI broken/disabled) instead of failing
+    # silently into the caller's "no NVIDIA GPU visible" message.
+    Write-Host "WARNING: could not query Win32_VideoController ($($_.Exception.Message)) - treating as no NVIDIA GPU" -ForegroundColor Yellow
+  }
   return $ids
+}
+
+# Shared prerequisites of the two Ada short-circuit modes (-AdaOvr runs
+# the race once; -AdaOvrStartup installs it at every logon): the Ada
+# family gate, the sha-pinned ssdiag, and exactly one visible NVIDIA GPU
+# (the --select device id). Fails with the one actionable message when a
+# prerequisite is missing; otherwise returns Family/Ssdiag/DeviceId.
+# $modeName feeds the family-gate message; $multiGpuHint completes the
+# multi-GPU message ("run ssdiag manually" / "install manually").
+function Resolve-AdaRaceContext {
+  param([string]$modeName, [string]$multiGpuHint)
+  $fam = Get-ResolvedFamily
+  if ($fam -notlike 'ad*') {
+    Fail "-$modeName is for Ada families only (resolved family: $fam) - pass -Family explicitly (e.g. -Family ad102), or run with the stick plugged in so nvuu-stick.json resolves it."
+  }
+  $ss = $Ssdiag
+  if (-not $ss) { $ss = Get-PinnedBestEffort $SsdiagPin (Join-Path $Work 'dl') 'the Ada TPC race needs ssdiag' }
+  if (-not $ss) { Fail 'no ssdiag available (pinned download failed; pass -Ssdiag PATH to override)' }
+  $ids = @(Get-AdaDevId)
+  if ($ids.Count -eq 0) { Fail 'no NVIDIA GPU visible to this pc - cannot pick a --select device id' }
+  if ($ids.Count -gt 1) { Fail "multiple NVIDIA GPUs detected ($($ids -join ', ')) - $multiGpuHint with the right --select id" }
+  return [pscustomobject]@{ Family = $fam; Ssdiag = $ss; DeviceId = $ids[0] }
 }
 
 function Write-AdaOvrBat($path, $devid) {
@@ -368,9 +428,6 @@ function Show-AdaTpcCheck($mapLines) {
   $cands = @(Get-TpcCandidates $mapLines)
   $rec = @($cands | Where-Object { $_.Kind -eq 'REC' })
   $off = @($cands | Where-Object { $_.Kind -eq 'OFF' })
-  # Stash the REC count for the end-of-build installer offer (the check
-  # only prints; callers never need the value on the pipeline).
-  $script:AdaTpcRecCount = $rec.Count
   if ($rec.Count -eq 0) {
     ''
     'Ada map check: no RECONFIG (REC) TPC cells on this map - nothing to unlock'
@@ -384,6 +441,17 @@ function Show-AdaTpcCheck($mapLines) {
     'this build handle it (install the logon race, or run it once now with'
     '-AdaOvr). Full recipe + payload caveat: README "Ada TPC route" section.'
   }
+}
+
+# The ONLY writer of \tx.ini. Every arming path (the interactive ask, the
+# -TpcUnlock flag, the -GpcUnlock pairing) goes through here, so the file
+# format - ascii, LF line endings, exactly one trailing newline, no BOM -
+# lives in one place. A wrong key or format here has burned this project
+# before (a boot-refusing typo); reviewers can audit the format once.
+function Write-TxIni($kvLines) {
+  $txPath = Join-Path $Root 'tx.ini'
+  if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
+  Set-Content -Path $txPath -Value ((@($kvLines) -join "`n") + "`n") -Encoding ascii -NoNewline
 }
 
 # Interactive arming (console runs only, no -TpcUnlock given): number the
@@ -410,9 +478,7 @@ function Invoke-TpcUnlockAsk($mapLines) {
       'fail closed in the loader).'
       try { $ans = Read-Host 'Revive with gpc_unlock = all-off + tpc_unlock = all-off (standard pairing)? [Y/n]' } catch { $ans = $null }
       if (-not $ans -or -not $ans.Trim() -or $ans.Trim().ToLower() -match '^y') {
-        $txPath = Join-Path $Root 'tx.ini'
-        if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
-        Set-Content -Path $txPath -Value "gpc_unlock = all-off`ntpc_unlock = all-off`n" -Encoding ascii -NoNewline
+        Write-TxIni @('gpc_unlock = all-off', 'tpc_unlock = all-off')
         "tx.ini armed    : gpc_unlock = all-off + tpc_unlock = all-off (family: $fam)"
         'Standard rc7 pairing: every healthy cut TPC recovers, [DEF] stays off.'
         'Takes effect on the next stick boot; a power cycle reverts. For'
@@ -469,9 +535,7 @@ function Invoke-TpcUnlockAsk($mapLines) {
     return
   }
   $spec = ($uniq | ForEach-Object { $_.Spec }) -join ','
-  $txPath = Join-Path $Root 'tx.ini'
-  if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
-  Set-Content -Path $txPath -Value "tpc_unlock = $spec`n" -Encoding ascii -NoNewline
+  Write-TxIni @("tpc_unlock = $spec")
   "tx.ini armed    : tpc_unlock = $spec (family: $fam)"
   'Takes effect on the next stick boot (loader transaction); power cycle'
   'reverts the shadows. Re-run -TpcMapOnly any time to re-check the map.'
@@ -558,17 +622,23 @@ $AdaTpcMsg = ('Ada EFI-side tpc_unlock is not supported (loader gate: auto modes
 # ---- pinned tool prerequisites (the release zip is resolved per channel) -----
 $Repo = 'physicsdolphin/nv-uefi-unlocker'
 $PinnedTag = 'v2.3.0-rc7'
-$Pins = @(
-  @{ Name = 'pe-sbat.exe'
-     Url = "https://github.com/$Repo/releases/download/v2.3.0-rc1/pe-sbat-x86_64-windows-0.1.0.exe"
-     Sha = 'E3699596EE0F68FE079226CA3D220E8B64D6BF2DE686723F0367123B006B981A' },
-  @{ Name = 'make-secureboot-cert.ps1'
-     Url = "https://raw.githubusercontent.com/$Repo/3a2144d24ebd7118f0087cd62a22d58d1f9511b3/tools/make-secureboot-cert.ps1"
-     Sha = '9EA00686797EA76F894AE6DB918F59489FE2F7A378661AAA7EE429F3F01CCCB0' },
-  @{ Name = 'shim-signed_1.59+15.8-0ubuntu2_amd64.deb'
-     Url = 'https://archive.ubuntu.com/ubuntu/pool/main/s/shim-signed/shim-signed_1.59+15.8-0ubuntu2_amd64.deb'
-     Sha = 'F8ED71CE2D91A304B6D5EB84997F846F331B554578BC02DBFE78E13AD8AC81A9' }
-)
+# Named pins (no positional indexing downstream): .sbat patch tool, the
+# Route B cert maker (commit-pinned), and the MS-signed shim deb.
+$peSbatPin = @{
+  Name = 'pe-sbat.exe'
+  Url  = "https://github.com/$Repo/releases/download/v2.3.0-rc1/pe-sbat-x86_64-windows-0.1.0.exe"
+  Sha  = 'E3699596EE0F68FE079226CA3D220E8B64D6BF2DE686723F0367123B006B981A'
+}
+$certMakerPin = @{
+  Name = 'make-secureboot-cert.ps1'
+  Url  = "https://raw.githubusercontent.com/$Repo/3a2144d24ebd7118f0087cd62a22d58d1f9511b3/tools/make-secureboot-cert.ps1"
+  Sha  = '9EA00686797EA76F894AE6DB918F59489FE2F7A378661AAA7EE429F3F01CCCB0'
+}
+$shimDebPin = @{
+  Name = 'shim-signed_1.59+15.8-0ubuntu2_amd64.deb'
+  Url  = 'https://archive.ubuntu.com/ubuntu/pool/main/s/shim-signed/shim-signed_1.59+15.8-0ubuntu2_amd64.deb'
+  Sha  = 'F8ED71CE2D91A304B6D5EB84997F846F331B554578BC02DBFE78E13AD8AC81A9'
+}
 
 # ssdiag for the step 6.6 TPC map snapshot: fetched like the other pinned
 # tools (same dl\ cache + sha256 verification) from the pinned tag's
@@ -603,54 +673,30 @@ function Get-Pinned($p, $dir) {
   $dest
 }
 
-# Best-effort fetch of the pinned ssdiag: same cache dir + sha256 check as
-# Get-Pinned, but ANY problem returns $null (with a warning) instead of
-# exiting, so the snapshot step can skip without killing the build.
-function Get-SsdiagBestEffort($dir) {
-  $dest = Join-Path $dir $SsdiagPin.Name
+# Best-effort fetch of a pinned tool: same cache dir + sha256 check as
+# Get-Pinned, but ANY problem returns $null (with a warning naming
+# $what) instead of exiting, so the optional step can skip without
+# killing the build. Used for the ssdiag snapshot tool and the Turing
+# GSP helper - both are "nice to have", unlike the mandatory pins above.
+function Get-PinnedBestEffort($p, $dir, $what) {
+  $dest = Join-Path $dir $p.Name
   try {
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    if ((Test-Path $dest) -and ((Get-FileHash $dest -Algorithm SHA256).Hash -eq $SsdiagPin.Sha)) {
-      Write-Host "cached   : $($SsdiagPin.Name)"
+    if ((Test-Path $dest) -and ((Get-FileHash $dest -Algorithm SHA256).Hash -eq $p.Sha)) {
+      Write-Host "cached   : $($p.Name)"
       return $dest
     }
-    Write-Host "downloading: $($SsdiagPin.Name)"
-    Invoke-WebRequest -Uri $SsdiagPin.Url -OutFile $dest -UseBasicParsing
+    Write-Host "downloading: $($p.Name)"
+    Invoke-WebRequest -Uri $p.Url -OutFile $dest -UseBasicParsing
     $h = (Get-FileHash $dest -Algorithm SHA256).Hash
-    if ($h -ne $SsdiagPin.Sha) {
+    if ($h -ne $p.Sha) {
       Remove-Item $dest -Force
-      Write-Host "WARNING: sha256 mismatch for $($SsdiagPin.Name) - TPC map snapshot skipped" -ForegroundColor Yellow
+      Write-Host "WARNING: sha256 mismatch for $($p.Name) - $what" -ForegroundColor Yellow
       return $null
     }
     return $dest
   } catch {
-    Write-Host "WARNING: could not obtain $($SsdiagPin.Name) ($($_.Exception.Message)) - TPC map snapshot skipped" -ForegroundColor Yellow
-    return $null
-  }
-}
-
-# Best-effort fetch of the pinned Turing helper: same shape as
-# Get-SsdiagBestEffort - any problem warns and returns $null (never
-# blocks the build).
-function Get-TuringHelperBestEffort($dir) {
-  $dest = Join-Path $dir $TuringHelperPin.Name
-  try {
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    if ((Test-Path $dest) -and ((Get-FileHash $dest -Algorithm SHA256).Hash -eq $TuringHelperPin.Sha)) {
-      Write-Host "cached   : $($TuringHelperPin.Name)"
-      return $dest
-    }
-    Write-Host "downloading: $($TuringHelperPin.Name)"
-    Invoke-WebRequest -Uri $TuringHelperPin.Url -OutFile $dest -UseBasicParsing
-    $h = (Get-FileHash $dest -Algorithm SHA256).Hash
-    if ($h -ne $TuringHelperPin.Sha) {
-      Remove-Item $dest -Force
-      Write-Host "WARNING: sha256 mismatch for $($TuringHelperPin.Name) - Turing helper not staged" -ForegroundColor Yellow
-      return $null
-    }
-    return $dest
-  } catch {
-    Write-Host "WARNING: could not obtain $($TuringHelperPin.Name) ($($_.Exception.Message)) - Turing helper not staged" -ForegroundColor Yellow
+    Write-Host "WARNING: could not obtain $($p.Name) ($($_.Exception.Message)) - $what" -ForegroundColor Yellow
     return $null
   }
 }
@@ -719,6 +765,17 @@ $PayloadVariantOrder = @{
   tu11x = @()
 }
 
+function New-VariantSpec($key, $vname, $spec) {
+  # The single place a variant-table entry is stamped for use: the loader
+  # reads the fixed name v67-<family>-four-plm.bin, so the stick name is
+  # derived here and never repeated at call sites. (Both the flag path
+  # and the interactive ask go through this.)
+  $spec['Key'] = $key
+  $spec['Name'] = $vname
+  $spec['StickName'] = "v67-$key-four-plm.bin"
+  return $spec
+}
+
 function Get-PayloadVariantKey($famRaw) {
   # Family alias -> variant-table key ('ga102'/'tu10x'/'tu11x'/'ad102');
   # $null when the family does not map (e.g. 'all', or 'localhost' before
@@ -759,11 +816,7 @@ function Get-PayloadVariantSpec($famRaw, $variant) {
   if (-not $tbl.ContainsKey($vname)) {
     Fail "-PayloadVariant '$variant' does not exist for $key. Valid: $($tbl.Keys -join ', ') (or omit it for the default release payload)"
   }
-  $spec = $tbl[$vname]
-  $spec['Key'] = $key
-  $spec['Name'] = $vname
-  $spec['StickName'] = "v67-$key-four-plm.bin"
-  return $spec
+  return New-VariantSpec $key $vname $tbl[$vname]
 }
 
 function Invoke-PayloadVariantAsk($famRaw) {
@@ -807,11 +860,7 @@ function Invoke-PayloadVariantAsk($famRaw) {
     $n = [int]$ans
     if ($n -ge 1 -and $n -le $order.Count) {
       $vname = $order[$n - 1]
-      $spec = $PayloadVariants[$key][$vname]
-      $spec['Key'] = $key
-      $spec['Name'] = $vname
-      $spec['StickName'] = "v67-$key-four-plm.bin"
-      return $spec
+      return New-VariantSpec $key $vname $PayloadVariants[$key][$vname]
     }
   }
   Write-Host "ignoring '$ans' - keeping the release default payload" -ForegroundColor Yellow
@@ -836,7 +885,7 @@ function Set-AutoRunMarker($root) {
 # also be called directly: build-stick.ps1 -TpcMapOnly [-Ssdiag PATH] [-Root X:\]
 if ($TpcMapOnly) {
   $ss = $Ssdiag
-  if (-not $ss) { $ss = Get-SsdiagBestEffort (Join-Path $Work 'dl') }
+  if (-not $ss) { $ss = Get-PinnedBestEffort $SsdiagPin (Join-Path $Work 'dl') 'TPC map snapshot skipped' }
   if (-not $ss) { Fail 'no ssdiag available (pinned download failed; pass -Ssdiag PATH to override)' }
   Save-TpcMap $ss $Root
   return
@@ -850,28 +899,17 @@ if ($TpcMapOnly) {
 # boot it into Windows, then run this once per boot. Relaunches elevated
 # when needed (one UAC prompt).
 if ($AdaOvr) {
-  $famOvr = Get-ResolvedFamily
-  if ($famOvr -notlike 'ad*') {
-    Fail ("-AdaOvr is for Ada families only (resolved family: $famOvr) - pass -Family" +
-          ' explicitly (e.g. -Family ad102), or run with the stick plugged in so' +
-          ' nvuu-stick.json resolves it.')
-  }
-  $ssOvr = $Ssdiag
-  if (-not $ssOvr) { $ssOvr = Get-SsdiagBestEffort (Join-Path $Work 'dl') }
-  if (-not $ssOvr) { Fail 'no ssdiag available (pinned download failed; pass -Ssdiag PATH to override)' }
-  $ids = @(Get-AdaDevId)
-  if ($ids.Count -eq 0) { Fail 'no NVIDIA GPU visible to this pc - cannot pick a --select device id' }
-  if ($ids.Count -gt 1) { Fail ("multiple NVIDIA GPUs detected ($($ids -join ', ')) - run ssdiag manually with the right --select id") }
-  $devid = $ids[0]
+  # Family gate + ssdiag + single-GPU device id: Resolve-AdaRaceContext
+  # (shared with -AdaOvrStartup below).
+  $ctx = Resolve-AdaRaceContext 'AdaOvr' 'run ssdiag manually'
+  $famOvr = $ctx.Family; $ssOvr = $ctx.Ssdiag; $devid = $ctx.DeviceId
   "Ada in-OS TPC override : ssdiag --ovr-race --sync-wpr --select $devid"
   'the override is volatile GPU state and must run AFTER booting the stick into'
   'Windows (the loader has to apply the RECONFIG-open state first).'
   if (-not (Test-Admin)) {
     'not elevated - relaunching in an elevated window; accept the UAC prompt and'
     'watch that window for the race result...'
-    $ovrArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-      '-AdaOvr', '-Family', $famOvr, '-Ssdiag', "`"$ssOvr`"")
-    Start-Process powershell -Verb RunAs -ArgumentList $ovrArgs
+    Start-Process powershell -Verb RunAs -ArgumentList (New-SelfArgs @('-AdaOvr', '-Family', $famOvr, '-Ssdiag', "`"$ssOvr`""))
     return
   }
   try { & $ssOvr --ovr-race --sync-wpr --select $devid 2>&1 | ForEach-Object { Write-Host "$_" } }
@@ -892,25 +930,14 @@ if ($AdaOvr) {
 # A plain Startup-folder bat running the race directly would be NON-elevated
 # (ssdiag needs admin), which is why the task does the executing.
 if ($AdaOvrStartup) {
-  $famS = Get-ResolvedFamily
-  if ($famS -notlike 'ad*') {
-    Fail ("-AdaOvrStartup is for Ada families only (resolved family: $famS) - pass -Family" +
-          ' explicitly (e.g. -Family ad102), or run with the stick plugged in so' +
-          ' nvuu-stick.json resolves it.')
-  }
-  $ssS = $Ssdiag
-  if (-not $ssS) { $ssS = Get-SsdiagBestEffort (Join-Path $Work 'dl') }
-  if (-not $ssS) { Fail 'no ssdiag available (pinned download failed; pass -Ssdiag PATH to override)' }
-  $idsS = @(Get-AdaDevId)
-  if ($idsS.Count -eq 0) { Fail 'no NVIDIA GPU visible to this pc - cannot pick a --select device id' }
-  if ($idsS.Count -gt 1) { Fail ("multiple NVIDIA GPUs detected ($($idsS -join ', ')) - install manually with the right --select id") }
-  $devidS = $idsS[0]
+  # Family gate + ssdiag + single-GPU device id: Resolve-AdaRaceContext
+  # (shared with -AdaOvr above).
+  $ctx = Resolve-AdaRaceContext 'AdaOvrStartup' 'install manually'
+  $famS = $ctx.Family; $ssS = $ctx.Ssdiag; $devidS = $ctx.DeviceId
   if (-not (Test-Admin)) {
     'not elevated - relaunching in an elevated window; accept the UAC prompt and'
     'watch that window for the install result...'
-    $stArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-      '-AdaOvrStartup', '-Family', $famS, '-Ssdiag', "`"$ssS`"")
-    Start-Process powershell -Verb RunAs -ArgumentList $stArgs
+    Start-Process powershell -Verb RunAs -ArgumentList (New-SelfArgs @('-AdaOvrStartup', '-Family', $famS, '-Ssdiag', "`"$ssS`""))
     return
   }
   $inst = Join-Path $env:ProgramData 'NV-Unlock'
@@ -1008,7 +1035,7 @@ foreach ($d in @($Work, (Join-Path $Work 'dl'), (Join-Path $Work 'rel'), (Join-P
 
 # ---- 0.5 version check / channel resolution ----------------------------------
 Step "0.5 version check"
-$stable = $null; $pre = $null
+$stable = $null; $pre = $null; $releases = $null
 try {
   $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=20" -UseBasicParsing -Headers @{'User-Agent' = 'nvuu-builder' }
   $stable = $releases | Where-Object { -not $_.prerelease } | Select-Object -First 1
@@ -1067,7 +1094,7 @@ $zipSha = Get-SumLine $zipAsset.name
 if (-not $zipSha) { Fail "SHA256SUMS for $buildTag does not list $($zipAsset.name) with a valid hash" }
 $zipPin = @{ Name = $zipAsset.name; Url = $zipAsset.browser_download_url; Sha = $zipSha }
 # pe-sbat: prefer the selected release's own asset when it ships one
-$pePin = $Pins[0]
+$pePin = $peSbatPin
 $peAsset = $rel.assets | Where-Object { $_.name -match 'pe-sbat.*windows.*\.exe$' } | Select-Object -First 1
 if ($peAsset) {
   $peSha = Get-SumLine $peAsset.name
@@ -1081,8 +1108,8 @@ if ($peAsset) {
 Step "1/6  download prerequisites ($buildTag)"
 $zipPath = Get-Pinned $zipPin (Join-Path $Work 'dl')
 $pePath  = Get-Pinned $pePin  (Join-Path $Work 'dl')
-$certSrc = Get-Pinned $Pins[1] (Join-Path $Work 'dl')
-$debPath = Get-Pinned $Pins[2] (Join-Path $Work 'dl')
+$certSrc = Get-Pinned $certMakerPin (Join-Path $Work 'dl')
+$debPath = Get-Pinned $shimDebPin (Join-Path $Work 'dl')
 
 # ---- 2. extract --------------------------------------------------------------
 Step "2/6  extract release zip + shim deb"
@@ -1140,7 +1167,7 @@ if (-not (Test-Path $loader)) { Fail "maker did not produce $loader" }
 # the unlocked card TDR-loops (Code 43). enable-turing-unlock.ps1 (upstream,
 # sha-pinned) sets that switch. Stage it on the stick so any Turing target has
 # it. Best effort: a failed fetch warns and skips - it never blocks the build.
-$turingHelper = Get-TuringHelperBestEffort (Join-Path $Work 'dl')
+$turingHelper = Get-PinnedBestEffort $TuringHelperPin (Join-Path $Work 'dl') 'Turing helper not staged'
 if ($turingHelper) {
   Copy-Item $turingHelper (Join-Path $Root 'enable-turing-unlock.ps1') -Force
   "staged         : enable-turing-unlock.ps1 (Turing targets: run it elevated, then RESTART)"
@@ -1201,9 +1228,7 @@ if (-not $TpcUnlock) {
     # -GpcUnlock without -TpcUnlock: write the standard rc7 pairing (the
     # TPC layer must cover the revived GPCs or the loader rolls back
     # GpcWithoutTpc).
-    $txPath = Join-Path $Root 'tx.ini'
-    if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
-    Set-Content -Path $txPath -Value "gpc_unlock = $gpcSpec`ntpc_unlock = all-off`n" -Encoding ascii -NoNewline
+    Write-TxIni @("gpc_unlock = $gpcSpec", 'tpc_unlock = all-off')
     "tx.ini armed: gpc_unlock = $gpcSpec + tpc_unlock = all-off (family: $(Get-ResolvedFamily))"
     'Standard rc7 pairing. Takes effect on the next stick boot; power cycle reverts.'
   }
@@ -1211,8 +1236,10 @@ if (-not $TpcUnlock) {
   # With -Family localhost the maker resolved the real family into
   # nvuu-stick.json; gate on that, not on the literal word 'localhost'.
   $fam = Get-ResolvedFamily; $spec = $TpcUnlock.Trim()
-  if ($spec -match '^(all\+def|all-off\+def|all)$') { $spec = 'all-off-def' }
-  if ($fam -like '*ga102*' -and $spec -match '^(all-off|all-off-def)$') {
+  # (?i): aliases are matched case-insensitively (the -GpcUnlock path
+  # lowercases its input; here the written spec keeps the user's case).
+  if ($spec -match '(?i)^(all\+def|all-off\+def|all)$') { $spec = 'all-off-def' }
+  if ($fam -like '*ga102*' -and $spec -match '(?i)^(all-off|all-off-def)$') {
     Fail 'ga102 refuses auto TPC modes (zero writes). Use an explicit position, e.g. -TpcUnlock GPC0.TPC0'
   }
   if ($fam -like 'ad*') {
@@ -1222,10 +1249,8 @@ if (-not $TpcUnlock) {
     Write-Host "WARNING: $AdaTpcMsg" -ForegroundColor Yellow
     Write-Host '         tx.ini NOT written - Ada TPC recovery runs in-OS after stick boot (see note at end).' -ForegroundColor Yellow
   } else {
-    $txPath = Join-Path $Root 'tx.ini'
-    if (Test-Path $txPath) { 'note: existing tx.ini replaced' }
-    $txVal = if ($gpcSpec) { "gpc_unlock = $gpcSpec`ntpc_unlock = $spec`n" } else { "tpc_unlock = $spec`n" }
-    Set-Content -Path $txPath -Value $txVal -Encoding ascii -NoNewline
+    if ($gpcSpec) { Write-TxIni @("gpc_unlock = $gpcSpec", "tpc_unlock = $spec") }
+    else { Write-TxIni @("tpc_unlock = $spec") }
     if ($gpcSpec) { "tx.ini armed: gpc_unlock = $gpcSpec + tpc_unlock = $spec (family: $fam)" }
     else { "tx.ini armed: tpc_unlock = $spec (family: $fam)" }
   }
@@ -1294,7 +1319,7 @@ if ($Label) {
 Step "6.6 TPC map snapshot (ssdiag, best effort)"
 $mapLines = $null
 $ss = $Ssdiag
-if (-not $ss) { $ss = Get-SsdiagBestEffort (Join-Path $Work 'dl') }
+if (-not $ss) { $ss = Get-PinnedBestEffort $SsdiagPin (Join-Path $Work 'dl') 'TPC map snapshot skipped' }
 if (-not $ss) {
   'ssdiag unavailable (pinned download failed) - snapshot skipped (pass -Ssdiag PATH to override; build is complete)'
 } elseif (Test-Admin) {
@@ -1316,8 +1341,7 @@ if (-not $ss) {
       # flashes by and closes on exit. Wait for a FRESH write of the map
       # (a stale file from an earlier run must not satisfy the wait), then
       # print it here.
-      $snapArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-        '-TpcMapOnly', '-Ssdiag', "`"$ss`"", '-Root', "`"$rootQ`"")
+      $snapArgs = New-SelfArgs @('-TpcMapOnly', '-Ssdiag', "`"$ss`"", '-Root', "`"$rootQ`"")
       Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $snapArgs
       'elevated snapshot launched (accept the UAC prompt) - waiting for the'
       'ssdiag deep scan to finish (up to 120s)...'
@@ -1353,8 +1377,16 @@ if (-not $ss) {
 # map for recoverable RECONFIG cuts and report; runs even with -TpcUnlock
 # given, since that path is refused on Ada anyway. Other families:
 # interactive arming.
+# $adaRecCount: how many RECONFIG cells the Ada map check found - the two
+# end-of-build blocks below ask about the in-OS race only when this is
+# non-zero (or unknown, i.e. no map to check). Counted here explicitly so
+# no function carries hidden state for later code to read.
+$adaRecCount = $null
 if ((Get-ResolvedFamily) -like 'ad*') {
-  if ($mapLines) { Show-AdaTpcCheck $mapLines }
+  if ($mapLines) {
+    Show-AdaTpcCheck $mapLines
+    $adaRecCount = @(Get-TpcCandidates $mapLines | Where-Object { $_.Kind -eq 'REC' }).Count
+  }
 } elseif (-not $TpcUnlock -and $mapLines -and -not [Console]::IsInputRedirected) {
   Invoke-TpcUnlockAsk $mapLines
 } elseif (-not $TpcUnlock -and $mapLines) {
@@ -1366,7 +1398,7 @@ if ((Get-ResolvedFamily) -like 'ad*') {
 # what is still actionable here: nothing when the map found no REC cells
 # (already reported by the map check), otherwise a short pointer ahead of
 # the y/N menu below. No repeating of what the install/menu just handled.
-if ((Get-ResolvedFamily) -like 'ad*' -and ($null -eq $script:AdaTpcRecCount -or $script:AdaTpcRecCount -gt 0)) {
+if ((Get-ResolvedFamily) -like 'ad*' -and ($null -eq $adaRecCount -or $adaRecCount -gt 0)) {
   ''
   'Ada TPC recovery is in-OS, not an EFI-side tx.ini: it rides on the stick'
   'boot + the ssdiag logon race (auto-replayed at every logon once installed'
@@ -1383,12 +1415,12 @@ if ((Get-ResolvedFamily) -like 'ad*' -and ($null -eq $script:AdaTpcRecCount -or 
 # nothing to unlock. Console runs only, like the other asks.
 if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
   $already = Test-Path (Join-Path $env:ProgramData 'NV-Unlock\ada-ovr.bat')
-  if ($null -eq $script:AdaTpcRecCount -or $script:AdaTpcRecCount -gt 0) {
+  if ($null -eq $adaRecCount -or $adaRecCount -gt 0) {
     ''
     if (-not $already) {
       try { $insAns = Read-Host 'Install the automatic logon race (Ada startup ovr)? (SYSTEM task + ProgramData files + Startup entry; needs admin) [y/N]' } catch { $insAns = $null }
       if ($insAns -match '^[yY]') {
-        $chArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-AdaOvrStartup', '-Family', (Get-ResolvedFamily))
+        $chArgs = New-SelfArgs @('-AdaOvrStartup', '-Family', (Get-ResolvedFamily))
         if ($ss) { $chArgs += @('-Ssdiag', "`"$ss`"") }
         Start-Process powershell -Verb RunAs -ArgumentList $chArgs
         'launched the installer in an elevated window - accept the UAC prompt and'
@@ -1400,7 +1432,7 @@ if ((Get-ResolvedFamily) -like 'ad*' -and -not [Console]::IsInputRedirected) {
     }
     try { $nowAns = Read-Host 'Run the race once now (in-OS override)? (only takes effect if this boot already has the stick unlock applied; needs admin) [y/N]' } catch { $nowAns = $null }
     if ($nowAns -match '^[yY]') {
-      $rnArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-AdaOvr', '-Family', (Get-ResolvedFamily))
+      $rnArgs = New-SelfArgs @('-AdaOvr', '-Family', (Get-ResolvedFamily))
       if ($ss) { $rnArgs += @('-Ssdiag', "`"$ss`"") }
       Start-Process powershell -Verb RunAs -ArgumentList $rnArgs
       'launched the race in an elevated window - accept the UAC prompt and watch'
