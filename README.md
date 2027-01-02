@@ -15,7 +15,7 @@ Therefore, every die of a family works.
 
 | Capability | Pascal (gp10x) | Turing (tu10x, tu11x) | Ampere (ga10x) | Ada (ad10x) |
 |------------|----------------|------------------------|----------------|-------------|
-| GPC unlock | No | Yes (2.3.0-rc7+) | No | No |
+| GPC unlock | Yes (in-OS; no stick; 94177829b3) | Yes (2.3.0-rc7+) | No | No |
 | TPC unlock | Yes (in-OS; no stick; a2a5e079dd) | Yes (EFI; 2.3.0-rc5+; tu11x 2.3.0-rc6+) | No (fused off) | Yes (RECONF; in-OS; 2.3.0-rc5+) |
 | rebar | No | Yes (2.1.12-rc8+) | Yes (2.1.12-rc8+) | Yes (2.1.12-rc8+) |
 | rebar_route | No | Yes (auto; 2.3.0-rc6+) | Yes (auto; 2.3.0-rc6+) | Yes (auto; 2.3.0-rc6+) |
@@ -251,13 +251,16 @@ creates a startup script that applies the TPC unlock at boot.
 - The state is volatile: a cold boot or power-off restores stock.
 - The pinned ssdiag release asset does not carry `--pascal-unlock`
   yet (the feature is on upstream main only; no published prebuilt
-  carries it). The builder then offers to pull the source from main and
-  build it here. With no Rust toolchain on the PC it offers to install
-  rustup via winget. If a build ever fails at the link step, it offers
-  to install the C++ Build Tools then. The build is cached afterwards
-  and carries no checksum. `-Ssdiag PATH` overrides with your own binary.
+  carries it). The builder then offers to pull a pinned upstream commit
+  and build it here. With no Rust toolchain on the PC it offers to
+  install rustup via winget. If a build ever fails at the link step, it
+  offers to install the C++ Build Tools then. The build is cached
+  afterwards and carries no checksum. `-Ssdiag PATH` overrides with your
+  own binary.
 - Measured: GTX 1080 Ti 28 -> 30 SM; GTX 1070 15 -> 20 SM; GTX 1060
   3GB 9 -> 10 SM.
+- Mining SKUs can carry whole-GPC cuts (OPT_GPC_DISABLE /
+  OPT_PES_DISABLE); the in-OS unlock releases those as well (volatile).
 - Startup script: task "NV-Unlock PascalOvr" (SYSTEM, at logon), files
   `C:\ProgramData\NV-Unlock\{ssdiag.exe, pascal-unlock.bat,
   pascal-unlock.log}`, plus a Startup-folder status bat. Standalone

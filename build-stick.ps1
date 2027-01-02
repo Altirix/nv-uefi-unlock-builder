@@ -640,6 +640,28 @@ function Resolve-TxKeys($keys) {
   $out
 }
 
+# Read-Host wrapper for the two gates that can ACT on an empty answer
+# (the GPC pairing defaults to yes, the DEF gate to no). An empty line
+# that arrives in under 150 ms cannot be a human answer - stale console
+# buffer or closed stdin - so the prompt is shown once more with an
+# explicit notice instead of silently falling to the default. A second
+# instant-empty read is final and returns $null.
+function Read-GateAnswer($prompt) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  try { $a = Read-Host $prompt } catch { $a = $null }
+  $sw.Stop()
+  if ([string]::IsNullOrWhiteSpace($a) -and $sw.ElapsedMilliseconds -lt 150) {
+    Write-Host 'no answer received - the empty line arrived before any key could be pressed.'
+    Write-Host 'Answering once more; Enter takes the default.'
+    $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $a = Read-Host 'answer now, or Enter for the default:' } catch { $a = $null }
+    $sw2.Stop()
+    if ([string]::IsNullOrWhiteSpace($a) -and $sw2.ElapsedMilliseconds -lt 150) { return $null }
+    return $a
+  }
+  return $a
+}
+
 # Interactive arming (console runs only, no -TpcUnlock given): number the
 # candidates, take a pick ('a' = all), write \tx.ini byte-identical to
 # what step 4 writes. Anything odd (no pick, bad numbers) just skips. On
@@ -662,7 +684,7 @@ function Invoke-TpcUnlockAsk($mapLines) {
       'the loader re-latches topology after FLR, then Pass 2 restores'
       'FEAT/SS/Quadro; factory [DEF] TPCs stay off; cards without PCIe FLR'
       'fail closed in the loader).'
-      try { $ans = Read-Host 'Revive with gpc_unlock = all-off + tpc_unlock = all-off (standard pairing)? [Y/n]' } catch { $ans = $null }
+      $ans = Read-GateAnswer 'Revive with gpc_unlock = all-off + tpc_unlock = all-off (standard pairing)? [Y/n]'
       if (-not $ans -or -not $ans.Trim() -or $ans.Trim().ToLower() -match '^y') {
         Write-TxIni @('gpc_unlock = all-off', 'tpc_unlock = all-off')
         "tx.ini armed    : gpc_unlock = all-off + tpc_unlock = all-off (family: $fam)"
@@ -689,8 +711,7 @@ function Invoke-TpcUnlockAsk($mapLines) {
     'verifies clean, but the OS will not initialize it. Recovery: pull'
     'the stick and cold power cycle (volatile; the card returns to'
     'stock).'
-    'Include them (test only)? [y/N]'
-    try { $ansD = Read-Host '' } catch { $ansD = $null }
+    $ansD = Read-GateAnswer 'Include them (test only)? [y/N]'
     if ($ansD -and $ansD.Trim().ToLower() -match '^y') { $defSpecs = $defCells }
     else { 'DEFECTIVE cells left alone (safe default).' }
   }
@@ -707,7 +728,16 @@ function Invoke-TpcUnlockAsk($mapLines) {
   }
   if ($cands.Count -eq 0) {
     if (& $armDefOnly) { return }
-    'No OFF/REC unlock candidates on this map - tx.ini left unwritten.'
+    if ($defCells.Count -eq 0) {
+      # The map reads live state: on a card that is unlocked right now
+      # (volatile shadows) every cut cell reads [ON], so there is nothing
+      # to arm. Say so instead of passing silently.
+      'Every cell reads enabled: the card is unlocked right now (volatile'
+      'shadows). The fuse map only reads back after a cold power cycle.'
+      'tx.ini left untouched - cold-boot and re-run to re-arm.'
+    } else {
+      'No OFF/REC unlock candidates on this map - tx.ini left unwritten.'
+    }
     return
   }
   ''
@@ -904,23 +934,32 @@ $SsdiagPin = @{
   Sha = 'C1F7446339DF1240CF57C5010715FFFB1608B65BE4996B5D1B447A79D5C2CB0E'
 }
 
+# The pull+build tracks a fixed upstream commit, not main: main moves
+# under a cached mirror mid-build. Bump this sha and the matrix cell
+# that cites the Pascal unlock together.
+$SsdiagMainPin = '5e64d74f02f8f247b518fab672f7c450290c331e'
+
 # ssdiag --pascal-unlock: the pinned 0.9.16 asset predates the flag; the
 # flag lives on upstream main only and no published prebuilt carries it.
 # Test-SsdiagFlag checks a binary; Get-MainSsdiag pulls the ssdiag crate
-# from upstream main and builds it locally (needs cargo), cached under
-# dl\main (repo mirror). A local build carries no checksum: warn on use.
+# from a pinned upstream commit ($SsdiagMainPin) and builds it locally
+# (needs cargo), cached under dl\main (repo mirror, wiped when the pin
+# changes). A local build carries no checksum: warn on use.
 function Test-SsdiagFlag($exe) {
   if (-not $exe -or -not (Test-Path $exe)) { return $false }
+  # EAP=Continue locally: the script-wide Stop preference would turn any
+  # stderr line from the exe into a terminating error.
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
     return ((& $exe --help 2>&1 | Out-String) -match 'pascal-unlock')
-  } catch { return $false }
+  } catch { return $false } finally { $ErrorActionPreference = $prevEap }
 }
 
 function Get-UpstreamDir($RepoDir, $Dst) {
   # Mirrors one upstream main directory into a local cache dir.
   $files = $null
   try {
-    $files = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/contents/$RepoDir`?ref=main" -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+    $files = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/contents/$RepoDir`?ref=$SsdiagMainPin" -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
   } catch {
     $script:SsdiagMainErr = "could not list upstream $RepoDir : $($_.Exception.Message)"
     return $false
@@ -937,25 +976,40 @@ function Get-UpstreamDir($RepoDir, $Dst) {
       continue
     }
     if ($f.type -ne 'file') { continue }
-    try {
-      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/$RepoDir/$($f.name)" -OutFile (Join-Path $Dst $f.name) -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
-    } catch {
-      $script:SsdiagMainErr = "download failed ($RepoDir/$($f.name)): $($_.Exception.Message)"
-      return $false
+    # raw.githubusercontent occasionally 404s a file that exists; retry
+    $dstF = Join-Path $Dst $f.name
+    $okF = $false
+    for ($try = 1; $try -le 3 -and -not $okF; $try++) {
+      try {
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$SsdiagMainPin/$RepoDir/$($f.name)" -OutFile $dstF -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+        $okF = $true
+      } catch {
+        if ($try -eq 3) {
+          $script:SsdiagMainErr = "download failed ($RepoDir/$($f.name)): $($_.Exception.Message)"
+          return $false
+        }
+        Start-Sleep -Seconds 2
+      }
     }
   }
   return $true
 }
 
 function Get-UpstreamFile($RepoFile, $Dst) {
-  if (Test-Path $Dst) { return $true }
+  # Always re-downloads: upstream main moves, and a stale mirror file
+  # (e.g. a #[path] include whose symbols grew upstream) breaks the build.
   New-Item -ItemType Directory -Path (Split-Path $Dst -Parent) -Force | Out-Null
-  try {
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/$RepoFile" -OutFile $Dst -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
-    return $true
-  } catch {
-    $script:SsdiagMainErr = "download failed ($RepoFile): $($_.Exception.Message)"
-    return $false
+  for ($try = 1; $try -le 3; $try++) {
+    try {
+      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$SsdiagMainPin/$RepoFile" -OutFile $Dst -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+      return $true
+    } catch {
+      if ($try -eq 3) {
+        $script:SsdiagMainErr = "download failed ($RepoFile): $($_.Exception.Message)"
+        return $false
+      }
+      Start-Sleep -Seconds 2
+    }
   }
 }
 
@@ -968,6 +1022,12 @@ function Get-MainSsdiag {
   # pulled file by file.
   $script:SsdiagMainErr = $null
   $root = Join-Path $Work 'dl\main'
+  # the mirror is pinned: a cache from another commit (or from the old
+  # main-tracking era, which wrote no marker) is wiped so the build tree
+  # matches $SsdiagMainPin exactly.
+  $pinFile = Join-Path $root 'SSDIAG_PIN'
+  $pinOk = (Test-Path $pinFile) -and ((Get-Content $pinFile -Raw).Trim() -eq $SsdiagMainPin)
+  if (-not $pinOk -and (Test-Path $root)) { Remove-Item $root -Recurse -Force }
   $dir = Join-Path $root 'tools\ssdiag'
   $rel = Join-Path $dir 'target\release'
   foreach ($c in @(Get-ChildItem (Join-Path $rel '*.exe') -ErrorAction SilentlyContinue)) {
@@ -1021,9 +1081,7 @@ function Get-MainSsdiag {
         }
         $incRepo = $parts -join '/'
         $incLocal = Join-Path $root ($parts -join '\')
-        if (-not (Test-Path $incLocal)) {
-          if (-not (Get-UpstreamFile $incRepo $incLocal)) { return $null }
-        }
+        if (-not (Get-UpstreamFile $incRepo $incLocal)) { return $null }
         $dirParts = @($parts | Select-Object -SkipLast 1)
         $incDirRepo = $dirParts -join '/'
         $incDirLocal = Join-Path $root ($dirParts -join '\')
@@ -1036,9 +1094,9 @@ function Get-MainSsdiag {
   # workspace root manifest: reswin inherits edition/license from it.
   # members/default-members are trimmed to what the mirror carries.
   $rootMan = Join-Path $root 'Cargo.toml'
-  if (-not (Test-Path $rootMan)) {
-    try {
-      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/Cargo.toml" -OutFile $rootMan -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+  # always re-fetched: upstream can add workspace members or move them
+  try {
+      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/$SsdiagMainPin/Cargo.toml" -OutFile $rootMan -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
     } catch {
       $script:SsdiagMainErr = "could not fetch the workspace root manifest: $($_.Exception.Message)"
       return $null
@@ -1053,10 +1111,15 @@ function Get-MainSsdiag {
       $mm.Groups[1].Value + ' = [' + ($keep -join ', ') + ']'
     })
     Set-Content -Path $rootMan -Value $mTxt -NoNewline
-  }
-  Write-Host 'pulling the ssdiag source from upstream main and building it here -'
+  Write-Host ("pulling the ssdiag source from pinned upstream commit {0} and building it here -" -f $SsdiagMainPin.Substring(0, 10))
   Write-Host 'a few minutes the first time; cached afterwards.'
-  $log = (& cargo build --release --manifest-path (Join-Path $dir 'Cargo.toml') --locked 2>&1 | Out-String)
+  # EAP=Continue locally: cargo prints progress (crates.io index, compiling)
+  # on stderr; the script-wide Stop preference would turn the first line
+  # into a terminating error. 2>&1 keeps it in $log for failure diagnostics.
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $log = (& cargo build --release --manifest-path (Join-Path $dir 'Cargo.toml') --locked 2>&1 | Out-String)
+  } finally { $ErrorActionPreference = $prevEap }
   if ($LASTEXITCODE -ne 0) {
     $script:SsdiagMainErr = "cargo build failed:`n$log"
     if ($log -match 'link\.exe|linker .*not found|can not find link') {
@@ -1067,9 +1130,12 @@ function Get-MainSsdiag {
     return $null
   }
   foreach ($c in @(Get-ChildItem (Join-Path $rel '*.exe') -ErrorAction SilentlyContinue)) {
-    if (Test-SsdiagFlag $c.FullName) { return $c.FullName }
+    if (Test-SsdiagFlag $c.FullName) {
+      Set-Content -Path $pinFile -Value $SsdiagMainPin -NoNewline
+      return $c.FullName
+    }
   }
-  $script:SsdiagMainErr = 'the built binary does not report --pascal-unlock (upstream source moved?)'
+  $script:SsdiagMainErr = 'the built binary does not report --pascal-unlock (pinned source does not carry it?)'
   return $null
 }
 
@@ -1081,7 +1147,10 @@ function Install-RustToolchain {
   # stable rustc links without link.exe. If a build ever fails at the
   # link step, Resolve-PascalSsdiag offers the Build Tools reactively.
   Write-Host 'installing rustup with winget - a few minutes...'
-  & winget install --id Rustlang.Rustup -e --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Null
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    & winget install --id Rustlang.Rustup -e --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Null
+  } finally { $ErrorActionPreference = $prevEap }
   $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
   if (@($env:PATH -split ';') -notcontains $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
   if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -1107,7 +1176,7 @@ function Resolve-PascalSsdiag($ss) {
     return $null
   }
   if (Get-Command cargo -ErrorAction SilentlyContinue) {
-    $ans = Read-Host 'pull the source from upstream main and build it here? y/N'
+    $ans = Read-Host 'pull the pinned upstream commit and build it here? y/N'
     if (-not ($ans -and $ans.Trim() -match '^(?i)y')) {
       Write-Host 'skipped; nothing was changed. Pass -Ssdiag PATH to retry with your own binary.'
       return $null
@@ -1120,7 +1189,7 @@ function Resolve-PascalSsdiag($ss) {
       Write-Host 'to a binary that carries --pascal-unlock.'
       return $null
     }
-    $ans = Read-Host 'rust is not installed. Install it with winget (Rustlang.Rustup), then pull the source from main and build here? y/N'
+    $ans = Read-Host 'rust is not installed. Install it with winget (Rustlang.Rustup), then pull the pinned commit and build here? y/N'
     if (-not ($ans -and $ans.Trim() -match '^(?i)y')) {
       Write-Host 'skipped; nothing was changed. Pass -Ssdiag PATH to retry with your own binary.'
       return $null
@@ -1136,7 +1205,10 @@ function Resolve-PascalSsdiag($ss) {
     $ans2 = Read-Host 'install the VS 2022 C++ Build Tools with winget? y/N'
     if ($ans2 -and $ans2.Trim() -match '^(?i)y') {
       Write-Host 'installing the Build Tools - multi-gigabyte, a few minutes or more...'
-      & winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --silent --accept-package-agreements --accept-source-agreements --override '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools' | Out-Null
+      $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+      try {
+        & winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --silent --accept-package-agreements --accept-source-agreements --override '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools' | Out-Null
+      } finally { $ErrorActionPreference = $prevEap }
       $built = Get-MainSsdiag
     }
   }
@@ -1590,8 +1662,10 @@ if ($PascalStartup) {
   "log          : $(Join-Path $inst 'pascal-unlock.log')"
   ''
   'running the unlock once now (volatile: it replays at every logon):'
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try { & $ssP --pascal-unlock 2>&1 | ForEach-Object { Write-Host "$_" } }
   catch { Write-Host "ssdiag error: $($_.Exception.Message)" -ForegroundColor Yellow }
+  finally { $ErrorActionPreference = $prevEap }
   "ssdiag exit code: $LASTEXITCODE"
   if ($script:SsdiagUnpinned) {
     'note: this ssdiag is a local build from upstream main source'
@@ -1634,8 +1708,10 @@ if (-not ($TpcMapOnly -or $AdaOvr -or $AdaOvrStartup -or $PascalStartup -or $Che
     'error, re-run this builder from an elevated PowerShell.'
   }
   'running the unlock: ssdiag --pascal-unlock'
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try { & $ssR --pascal-unlock 2>&1 | ForEach-Object { Write-Host "$_" } }
   catch { Write-Host "ssdiag error: $($_.Exception.Message)" -ForegroundColor Yellow }
+  finally { $ErrorActionPreference = $prevEap }
   "ssdiag exit code: $LASTEXITCODE"
   if ($LASTEXITCODE -eq 0) {
     'the unlock is applied. The state is volatile: a cold boot or power-off'
@@ -1725,8 +1801,10 @@ if ($AdaOvr) {
     Start-Process powershell -Verb RunAs -ArgumentList (New-SelfArgs @('-AdaOvr', '-Family', $famOvr, '-Ssdiag', "`"$ssOvr`""))
     return
   }
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try { & $ssOvr --ovr-race --sync-wpr --select $devid 2>&1 | ForEach-Object { Write-Host "$_" } }
   catch { Write-Host "ssdiag error: $($_.Exception.Message)" -ForegroundColor Yellow }
+  finally { $ErrorActionPreference = $prevEap }
   "ssdiag exit code: $LASTEXITCODE"
   'replay after every cold boot (same command, or build-stick.ps1 -AdaOvr).'
   'the base unlock (Tensor/PLM/SS) is unaffected by any of this.'
@@ -1781,8 +1859,10 @@ if ($AdaOvrStartup) {
   ''
   'running the race once now (a no-op if this boot has not applied the loader'
   'unlock yet - the override is volatile and replays at every logon):'
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try { & $ssS --ovr-race --sync-wpr --select $devidS 2>&1 | ForEach-Object { Write-Host "$_" } }
   catch { Write-Host "ssdiag error: $($_.Exception.Message)" -ForegroundColor Yellow }
+  finally { $ErrorActionPreference = $prevEap }
   "ssdiag exit code: $LASTEXITCODE"
   ''
   'verify after the next stick boot: one ada-ovr.log entry per logon, plus'
@@ -2310,6 +2390,10 @@ if ((Get-ResolvedFamily) -like 'ad*') {
   Invoke-TpcUnlockAsk $mapLines
 } elseif (-not $TpcUnlock -and $mapLines) {
   'TPC unlock selection needs a real console - re-run interactively or pass -TpcUnlock SPEC'
+} elseif (-not $TpcUnlock) {
+  'No TPC map from the in-OS scan this run (scan failed, or the card is'
+  'rejected in Windows): the TPC pick is skipped; the stick-side build'
+  'proceeds unchanged.'
 }
 # Ada end-of-build note: state-aware and compact on purpose. The full #369
 # recipe (payload swap, marker, ssdiag command, install/removal) lives in
