@@ -1,234 +1,291 @@
-# NV-UNLOCK builder stick
+﻿# NV-UNLOCK builder stick
 
-This folder has one file: `build-stick.ps1`. It makes a USB stick that
-unlocks your GPU at every boot. The stick uses Secure Boot Route B:
-a Microsoft-signed shim plus MokManager hash enrollment. Secure Boot
-stays ON.
+The builder is one file: `build-stick.ps1`. It makes a USB stick.
+The stick unlocks the GPU at every boot. The stick uses Secure Boot
+Route B: a Microsoft-signed shim and MokManager hash enrollment. Secure
+Boot stays ON.
 
-The builder gets all other tools itself. It checks every download with
-sha256. You need only Windows PowerShell 5.1, which Windows already
-has. No WSL. No SDK. No extra files.
-
-## What the builder does
-
-- Base unlock (Tensor/PLM/SS): EFI-side. The loader applies it at every
-  boot from the stick.
-- TPC map: the builder reads your GPU TPC map, then asks which cut TPCs
-  to unlock. Answer 0 for no TPC unlock (base unlock only). It saves
-  your answer to `\tx.ini`. Ada is different: the builder reads the
-  map, then offers the in-OS race (below).
-- Ada logon race: the builder can install it once. TPC recovery then
-  replays automatically. One y/N answer. You can remove it fully.
-- Nothing installs on your pc unless you answer y.
-- Hash enrollment lasts one build. Rebuild the stick, then enroll the
-  new hash.
+The builder downloads all other tools. It checks every download with
+sha256. You need Windows PowerShell 5.1 and git.
 
 ## What it supports
 
-One payload per family. At boot the loader reads the real die id, so
-every die of a family works.
+Each family has one payload. At boot, the loader reads the real die id.
+Therefore, every die of a family works.
 
-| Family                | GPC unlock             | TPC unlock                        |
-|-----------------------|------------------------|-----------------------------------|
-| Turing (tu10x, tu11x) | Yes (since v2.3.0-rc7) | Yes (EFI; since v2.3.0-rc5; tu11x since v2.3.0-rc6) |
-| Ampere (ga10x)        | No                     | No (fused off)                    |
-| Ada (ad10x)           | No                     | Yes (RECONF only, in-OS; since v2.3.0-rc5) |
+| Capability | Pascal (gp10x) | Turing (tu10x, tu11x) | Ampere (ga10x) | Ada (ad10x) |
+|------------|----------------|------------------------|----------------|-------------|
+| GPC unlock | No | Yes (rc7+) | No | No |
+| TPC unlock | Yes (in-OS; no stick) | Yes (EFI; rc5+; tu11x rc6+) | No (fused off) | Yes (RECONF; in-OS; rc5+) |
+| rebar | No | Yes | Yes | Yes |
+| rebar_route | No | Yes (auto) | Yes (auto) | Yes (auto) |
+| rebar_realloc | No | Yes (auto) | Yes (auto) | Yes (auto) |
+| acpi_widen | No | Yes (auto) | Yes (auto) | Yes (auto) |
+| devid_swap | No | Yes (auto: CMP) | No | No |
+| ecc | No | No | Yes (aon42) | Yes (default payload) |
+| msix | No | Yes | Yes | Yes |
+| rebar_cap | No | No | Yes (aon42) | No |
+| sriov | No | No | Yes (aon42) | No |
 
-Not supported: pre-Turing (GTX 900/10), GA100 (A100), Hopper,
+The rebar-to-sriov rows are the rc8 feature keys. All are optional and
+default OFF. The upstream tool does not ask about them; the builder asks
+on console runs; `-TxKey` covers scripted runs. See "rc8 feature keys"
+under Extra options.
+
+Pascal needs no stick. The builder detects a Pascal target, runs the
+in-OS unlock, and offers a startup script. See "Pascal route". Volta and
+Maxwell 2 are theoretical only upstream (read-only scans; no unlock
+transactions).
+
+Not supported: Maxwell 1 / Kepler and earlier, GA100 (A100), Hopper,
 RTX 50 / Blackwell. For the per-card matrix and device-id ranges, see
 upstream `docs/compatibility.md`.
 
-## How to run
+Notes:
 
-On the target pc, open the stick folder. Run this command:
+- aon42 = the rc8 42-write all-AON golden payload. ecc, rebar_cap, and
+  sriov need it on Ampere; without it the keys skip with zero writes.
+  The builder stages it automatically when you arm those keys.
+- msix: GA102 verified (6 vectors). Turing and Ada await on-silicon
+  readback.
+- ecc: GA102/GA104M measured. Ada enabled, not silicon-verified. Turing
+  ignores it. `full` mode costs 1/16 VRAM; the prompt arms `ecc = sram`.
+- devid_swap: Turing only. `auto` covers CMP 40HX/30HX/50HX. Retail
+  cards need an explicit target: `-TxKey devid_swap=0x1F07`.
+- rebar_cap and sriov: GA102 measured. Ada deferred (the default payload
+  lacks the PLMs). Turing has no such PLM.
+- rebar_route `auto` falls back per family with readback-verified
+  restores: Turing (config, xve_pair, cya_cfg), Ampere (xve_pair,
+  cya_cfg), Ada (xve_pair only).
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build-stick.ps1
+## What it does
+
+- Builds the stick: EFI loader + family payload + `\tx.ini` + shim and
+  MokManager (Route B hash enrollment). Secure Boot stays ON.
+- Reads the TPC map, then asks which cut TPCs to unlock. Enter 0 = base
+  unlock only. Ada offers the in-OS race instead.
+- Asks about the rc8 feature keys (rebar_route, rebar_realloc,
+  acpi_widen, msix, devid_swap, ecc, rebar_cap, sriov - per family).
+  All default OFF.
+- Turing: applies the GSP firmware mode (the Code 43 fix) on this pc.
+  See below.
+- Asks about payload variants (experimental; Enter = release default).
+- The builder installs nothing on your PC unless you answer y.
+- Hash enrollment lasts one build. Rebuild the stick, then enroll the
+  new hash.
+
+### How to run
+
+On the target PC, open a terminal on the USB stick (for example
+`E:\`):
+
+```
+git clone https://github.com/Altirix/nv-uefi-unlock-builder
+.\nv-uefi-unlock-builder\build-stick.ps1
 ```
 
-By default the builder targets the stick it sits on (this file lives on
-the stick). If the script lives elsewhere, it uses the single FAT32 USB
-stick attached; with none or several attached it stops and asks you to
-pass `-Root`. An explicit `-Root` always wins.
+The clone and the build both land on the stick. If you cloned elsewhere
+(for example `C:`), the builder uses the single FAT32 USB stick that is
+attached. If no stick or several sticks are attached, it stops and asks
+for `-Root`. The target must be the drive root of a FAT32 USB stick:
+UEFI firmware boots FAT32 only, and it looks for `\EFI\` at the root
+only. If the target is not correct, the builder stops and prints the
+exact `format` command. Formatting erases the stick.
 
-The builder first checks its target: the build must land at the **drive
-root** of a USB stick formatted FAT32 (UEFI firmware only boots FAT32,
-and only looks for `\EFI\` at the root). If it is not, the builder
-stops and prints the exact `format` command to run - formatting erases
-the stick, so back anything you need off it first.
+At the end, the builder asks whether to restart the PC into UEFI setup
+now or later. It does not restart without your choice.
 
-The builder builds the stick. It asks what you want: TPC picks; on Ada,
-whether to install the logon race and whether to run it now. Then it
-prints the enrollment steps below. At the end it asks whether to
-restart into UEFI setup now or later. It never restarts without your
-choice.
+### First boot (one time, per build)
 
-In a PowerShell window you can also run
-`Set-ExecutionPolicy -Scope Process Bypass -Force`, then
-`.\build-stick.ps1`.
-
-## First boot (one time, per build)
-
-1. If BitLocker is on, suspend it:
-   `Suspend-BitLocker -MountPoint C: -RebootCount 2`
-2. Boot from the stick. The shim shows "Verification failed: (0x1A)".
-   This is expected. Press any key in the 10-second window. MokManager
-   opens.
-3. Choose "Enroll hash from disk". Select `MOK_ENROLL_THIS_FILE_FROM_HASH.efi`
-   in the stick root. Do not type a Get-FileHash value. MOK enrolls the
-   PE image hash.
-4. Shut down. Set the one-time password. Reboot. Choose Enroll MOK and
-   enter the password.
+1. If BitLocker is on, suspend it: `Suspend-BitLocker -MountPoint C: -RebootCount 2`
+2. Start the PC from the stick. The shim shows "Verification failed:
+   (0x1A)". This is normal. Press any key in the 10-second window.
+   MokManager opens.
+3. Select "Enroll hash from disk". Select `MOK_ENROLL_THIS_FILE_FROM_HASH.efi`
+   in the stick root. Do not enter a Get-FileHash value.
+4. Shut down the PC. Set the one-time password. Start the PC again.
+   Select Enroll MOK and enter the password.
 5. The loader runs the GPU transaction. Press Space or Enter within 30
    seconds. If the build wrote `\i_know_what_i_am_doing.txt`, the loader
-   runs automatically after 5 seconds. Any key still aborts it. Delete
-   that file to stop the auto-run.
+   runs automatically after 5 seconds. Delete this file to stop the
+   automatic run.
 
-## Flags (usually not needed)
+### Turing GSP firmware mode (Code 43 fix)
+
+A Turing target needs Windows GSP firmware mode (`EnableGpuFirmware=1`).
+Without it, the unlocked card TDR-loops and shows Code 43. The builder
+applies this switch automatically on the target PC during a Turing
+build - the same registry change the helper script makes. RESTART after
+the build to apply it. Hibernate/resume does not apply it.
+
+The builder also stages `enable-turing-unlock.ps1` on the stick (sha-
+pinned). Run it elevated on other machines, or with `-Remove` to revert
+the setting. If the builder cannot write the switch (no admin), it
+warns and points you to the staged script.
+
+## How to remove
+
+- GPU unlock: volatile. A cold boot or power-off restores stock. Remove
+  the stick to stop the boot-time unlock. Nothing touches the VBIOS.
+- Startup scripts: both the Ada and the Pascal route create a startup
+  script that applies the TPC unlock at every logon. Remove them with:
+  - Ada: `schtasks /Delete /TN "NV-Unlock AdaOvr" /F`, delete
+    `C:\ProgramData\NV-Unlock`, delete the Startup-folder
+    "NV-Unlock AdaOvr.bat".
+  - Pascal: `schtasks /Delete /TN "NV-Unlock PascalOvr" /F`, delete
+    `C:\ProgramData\NV-Unlock`, delete the Startup-folder
+    "NV-Unlock PascalOvr.bat".
+  Both routes share `C:\ProgramData\NV-Unlock`; delete the folder once.
+- GSP firmware mode: run the stick's `enable-turing-unlock.ps1` with
+  `-Remove` (elevated), then RESTART.
+- Automatic run marker: delete `\i_know_what_i_am_doing.txt` from the
+  stick.
+- The stick itself: delete the built files, or reformat the stick.
+
+## Extra options
+
+### Flags (usually not needed)
 
 | Flag | What it does |
 |------|--------------|
-| -TpcUnlock SPEC | Skip the ask and arm SPEC. Turing: all-off is fine. ga102: explicit positions only. Ada: refused, so the builder warns. |
-| -GpcUnlock SPEC | Turing only (rc7): revive whole GPC rows. Use `all-off` or `GPC0,GPC2`. Pairs with `tpc_unlock = all-off` (below). |
-| -TpcMapOnly | Only save the TPC map to `\tpc-map.txt`. If ssdiag finds no map, the builder shows its output and keeps the full log at `\ssdiag-last-output.txt`. |
-| -AdaOvr | Run the Ada in-OS race once now. Handles devid and UAC. |
-| -AdaOvrStartup | Install the Ada logon race (no build). See below. |
-| -Family X | Force a family. Default: localhost (auto-detect). |
-| -Channel stable / prerelease, -Tag vX.Y.Z | Loader version. Default: pinned v2.3.0-rc7 (fully verified). Others: sha256-verified with the release SHA256SUMS. |
-| -Check | Print pinned and latest loader versions. Change nothing. |
-| -Root G:\ | Build to a different volume. Default: the stick this script sits on, else the single FAT32 USB stick attached. Must be a drive root (e.g. `E:\`), never a subfolder. |
+| -TpcUnlock SPEC | Skip the TPC question and arm SPEC. Turing: all-off is acceptable. ga102: explicit positions only. Ada: the builder refuses this flag and prints a warning. |
+| -GpcUnlock SPEC | Turing only (rc7). Revive whole-row-disabled GPCs: `all-off` or `GPC0,GPC2`. See "Turing whole-GPC unlock". |
+| -TxKey key=value | Extra `\tx.ini` keys, ";"-separated, e.g. `-TxKey 'rebar_route=auto;acpi_widen=auto'`. The keys are written even when TPC/GPC arming is skipped or refused. Console builds also ask about these keys; keys given here are skipped by that ask. The builder refuses `tpc_unlock`/`gpc_unlock` with this flag. |
+| -TpcMapOnly | Save the TPC map to `\tpc-map.txt` only. |
+| -AdaOvr | Run the Ada in-OS race one time now (handles devid and UAC). |
+| -AdaOvrStartup | Install the Ada logon startup script (no build). See "Ada route". |
+| -PascalStartup | Install the Pascal logon startup script (no build). See "Pascal route". |
+| -Family X | Set a family directly. Default: localhost (auto-detect). |
+| -Channel stable / prerelease, -Tag vX.Y.Z | Loader version. Default: the pinned v2.3.0-rc8 (fully verified). Other versions: sha256 verification against the release SHA256SUMS. |
+| -Check | Show the pinned and the latest loader versions. Change nothing. |
+| -Root G:\ | Build to a different volume. Default: the stick that contains the script, else the single attached FAT32 USB stick. Must be a drive root (for example `E:\`). |
 | -Work DIR | Download and cache folder. Default: %TEMP%\nvuu-builder. |
-| -Label NAME | Name the built volume. '' skips the rename. |
-| -Ssdiag PATH | Use a different map-snapshot tool. |
-| -PayloadVariant N | Skip the payload ask and stage this variant (below). |
-| -AutoRun | Write `\i_know_what_i_am_doing.txt` (auto-run at boot, no 30s wait). The maker script asks about this at build time; the builder no longer re-asks. |
+| -Label NAME | Name the built volume. '' does not rename. |
+| -Ssdiag PATH | Use a different map-snapshot/unlock tool. |
+| -PayloadVariant N | Skip the payload question and stage this variant. See "Payload variants". |
+| -AutoRun | Write `\i_know_what_i_am_doing.txt` (automatic run at boot, no 30-second wait). |
 
-## Turing whole-GPC unlock (rc7, issue #415)
+### Payload variants
 
-rc7 adds `gpc_unlock`. It revives whole-row-disabled GPCs on Turing
-(TU102/104/106/116/117) with a two-pass PCIe FLR path. The loader edits
-the GPC/PES latches, then FLRs the card. VBIOS DevInit runs again and
-re-latches the topology. Pass 2 then restores FEAT/SS/Quadro and
-rewrites the ReBAR registers. Factory `[DEF]` TPCs stay off; forcing
-them crashes the driver.
-
-- Builder offer: on Turing, if the TPC map shows a whole-row-disabled
-  GPC (a "GPC disabled" row), the build ask offers the standard pairing:
-  `gpc_unlock = all-off` + `tpc_unlock = all-off`. Enter = yes.
-- Scripted: `-GpcUnlock all-off` (or `GPC0,GPC2`). Without `-TpcUnlock`,
-  the builder writes the standard pairing. The TPC layer must cover the
-  revived GPCs, or the loader rolls back (`GpcWithoutTpc`).
-- Requirements: PCIe FLR (DEVCAP bit28=1). Non-FLR cards (e.g. Tesla
-  T10) fail closed in the loader. `\tx-gpc-sbr-test.txt` is experimental;
-  SBR is not an FLR substitute, so leave it off.
-- Evidence: one external single-card proof (TU104 RTX 2060, 30 -> 44 SM,
-  5 -> 6 GPC, issue #415) plus a local TU106 full-die negative control.
-  Other dies are per-card candidates: read `STATUS_OPT_GPC`,
-  `DEVCAP bit28`, and the TPC matrix first. All state is volatile. Use
-  S4 or a cold boot; S3 bypasses the loader and desyncs topology.
-- GA10x and Ada refuse `-GpcUnlock` (Turing only).
-
-## Turing GSP firmware mode (Code 43 fix)
-
-A Turing target needs Windows GSP firmware mode, or the unlocked card
-TDR-loops and shows Code 43. The builder stages `enable-turing-unlock.ps1`
-on the stick (sha-pinned to the rc7 tag). On the target, run it from an
-elevated PowerShell, then RESTART:
-
-    .\enable-turing-unlock.ps1
-
-It sets `EnableGpuFirmware=1` for the Turing GPU. `-Remove` reverts it.
-The maker also warns during the build if GSP mode looks off.
-
-## Payload variants
-
-A plain build asks which payload to use. It shows a numbered offer for
-the detected family. Enter keeps the release default. You do not need a
-flag; `-PayloadVariant N` only skips the ask. The options are
-sha-pinned experimental assets from the v2.3.0-rc-ampere-diag release.
-The builder stages them as `v67-<family>-four-plm.bin`. Rebuild and
-press Enter to restore the release payload. Custom payloads print an
-expected PROVENANCE MISMATCH warning at boot (fnv1a32 printed when
-documented) and continue.
+A plain build asks which payload to use: a numbered offer per detected
+family; Enter = release default. `-PayloadVariant N` skips the question.
+Variants stage as `v67-<family>-four-plm.bin`; a rebuild without a
+variant restores the release payload. A custom payload shows an expected
+PROVENANCE MISMATCH warning at boot (it prints fnv1a32 when documented)
+and continues.
 
 | Family | Variant | What it is |
 |--------|---------|------------|
+| ga102 | `aon42` | rc8 42-write all-AON golden. Opens the gates the `ecc`, `rebar_cap`, and `sriov` keys need. Generated by the rc8 release's own asset tool, sha-verified (`136f4a1d...`). Unproven on silicon until readback. |
 | ga102 | `six` | ampere-diag six-write. Opens FEAT/D0/D8/E0 and probes 0x821058. First attempt; same role as the default. |
-| ga102 | `doors59` | 59-write all-gates fallback. Use it when `loader.log` shows `TPC-EDIT: CHECK FAILED preflight`. The GA102 chain is simulation-validated; the grammar is field-proven on GA106. |
+| ga102 | `doors59` | 59-write all-gates fallback. Use when `loader.log` shows `TPC-EDIT: CHECK FAILED preflight`. |
 | tu10x | `doors328` | 328-write aggressive all-gates. TU102/TU104/TU106 only. Never use with `\tx-wdata-probe.txt`. |
-| tu11x | - | None upstream. The pinned rc7 payload is the mainline four-gate golden. |
-| ad102 | - | None. The pinned rc7 default Ada payload is the six-write FEAT+XVE+RECONFIG golden; it covers #369. The old `feat-reconf` dual-gate + marker are retired upstream. |
+| tu11x | - | None. The rc8 payload is the mainline four-gate golden. |
+| ad102 | - | None. The rc8 default Ada payload (six-write FEAT+XVE+RECONFIG golden) covers #369. |
 
-Quadro note (since rc6): the Quadro override is ON by default for 20/30/40
-series (reverse gate). To opt out, set `quadro = false` in `\tx.ini` or
-put a `\tx-no-quadro.txt` marker on the stick.
+The Quadro override is ON by default for the 20/30/40 series (since
+rc6). Refuse it with `quadro = false` in `\tx.ini`, or `\tx-no-quadro.txt`.
 
-After a variant boot, check `loader.log` on the stick for the verdict:
-TPC lines like `34 -> 36`, and no `ETpcEdit`.
+### rc8 feature keys (builder prompt)
 
-## Ada TPC route (repo issue #369)
+The upstream tool does not ask about these keys. The builder asks per
+key in step 4/6, for the detected family. Enter or N skips. All keys
+default OFF.
 
-Ada refuses EFI-side tpc_unlock. TPC recovery happens in the OS:
+| Family | Keys offered |
+|--------|--------------|
+| Turing (tu10x, tu11x) | rebar_route, rebar_realloc, acpi_widen, msix, devid_swap |
+| Ampere (ga10x) | rebar_route, rebar_realloc, acpi_widen, msix, ecc, rebar_cap, sriov |
+| Ada (ad10x) | rebar_route, rebar_realloc, acpi_widen, msix, ecc |
 
-- After a stick boot, run: `ssdiag --ovr-race --sync-wpr --select <devid>`.
-  The builder reads the devid from WMI; it pins ssdiag 0.9.14. The state
-  is volatile, so replay after every cold boot. Verified: AD107 28e1,
-  20->24 SM.
-- For automatic replay: `build-stick.ps1 -AdaOvrStartup` (one time,
-  admin). It installs the SYSTEM task "NV-Unlock AdaOvr" (at logon,
-  highest, no UAC), plus `C:\ProgramData\NV-Unlock\{ssdiag.exe,
-  ada-ovr.bat, ada-ovr.log}` and a startup-folder status bat. A plain
-  Ada build offers this at the end (one y + one UAC). After the next
-  stick boot, verify via ada-ovr.log.
-- Removal (all three): `schtasks /Delete /TN "NV-Unlock AdaOvr" /F`,
-  delete `C:\ProgramData\NV-Unlock`, delete the startup-folder bat.
-- Payload: on the pinned rc7 loader, the default Ada payload
-  (v67-ad102-four-plm.bin) is the six-write FEAT+XVE+RECONFIG golden
-  that carries this recipe. No payload swap needed. The old
-  `feat-reconf` dual-gate payload + `\tx-ada-feat-only.txt` marker are
-  retired upstream: rc6+ loaders no longer know the marker, and the
-  legacy four-write chain fails the new POST-BOOT check. Linux
-  equivalent: `diag-unlock.py --ovr-race`.
+- `y` arms the key: rebar_route, rebar_realloc, and acpi_widen write
+  `= auto`; msix and sriov write `= true`; ecc writes `= sram`;
+  devid_swap writes `= auto`.
+- `rebar_cap` asks for a value: a power-of-two size (128MB-2048GB, e.g.
+  256GB) or a selector (1-15). The builder validates it before writing;
+  the loader refuses boot on a malformed value.
+- ecc, rebar_cap, and sriov on Ampere need the `aon42` payload. The
+  builder stages it automatically when you arm those keys. If you
+  staged a different variant, the builder warns instead, and the keys
+  skip with zero writes at boot.
+- Keys passed with `-TxKey` are skipped by the prompt. A duplicate key
+  in `tx.ini` refuses boot, so the builder never writes one twice.
+- Scripted builds (redirected input) get no prompt. Pass the keys with
+  `-TxKey`.
+- The keys are volatile. They replay on every stick boot and vanish at
+  power-off. Nothing touches the VBIOS.
+
+### Ada route (repo issue #369)
+
+Ada refuses EFI-side tpc_unlock. TPC recovery runs in the OS:
+`ssdiag --ovr-race --sync-wpr --select <devid>`. The state is volatile;
+replay after every cold boot. Verified: AD107 28e1, 20->24 SM.
+
+- Startup script (automatic replay): a plain Ada build offers it at the
+  end (one y + one UAC), or run `build-stick.ps1 -AdaOvrStartup` (one
+  time, admin). It installs the SYSTEM task "NV-Unlock AdaOvr" (at
+  logon, highest, no UAC), the files
+  `C:\ProgramData\NV-Unlock\{ssdiag.exe, ada-ovr.bat, ada-ovr.log}`, and
+  a Startup-folder status bat. Like the Pascal route, it creates a
+  startup script that applies the TPC unlock at every logon.
+- Run once now: `build-stick.ps1 -AdaOvr`.
+- Payload: the pinned rc8 default Ada payload carries the recipe. No
+  payload swap needed. Linux equivalent: `diag-unlock.py --ovr-race`.
+
+### Pascal route (no stick)
+
+The builder detects a Pascal target (the upstream allowlist: GP102
+`1b06` GTX 1080 Ti, GP104 `1b81` GTX 1070, GP106 `1c02` GTX 1060 3GB)
+and does not build a stick. It runs `ssdiag --pascal-unlock` for you,
+states that a USB boot stick is not needed, and offers a startup script
+so the TPC unlock applies at every logon. Like the Ada route, it
+creates a startup script that applies the TPC unlock at boot.
+
+- The state is volatile: a cold boot or power-off restores stock.
+- The pinned ssdiag 0.9.16 release asset does not carry `--pascal-unlock`
+  yet (the feature is on upstream main only; no released checksummed
+  asset carries it). The builder reports this when the run fails. Pass
+  `-Ssdiag PATH` to a main-branch build.
+- Measured: GTX 1080 Ti 28 -> 30 SM; GTX 1070 15 -> 20 SM; GTX 1060
+  3GB 9 -> 10 SM.
+- Startup script: task "NV-Unlock PascalOvr" (SYSTEM, at logon), files
+  `C:\ProgramData\NV-Unlock\{ssdiag.exe, pascal-unlock.bat,
+  pascal-unlock.log}`, plus a Startup-folder status bat. Standalone
+  install: `build-stick.ps1 -PascalStartup`.
+- After a failure, do not retry in the same session. Power the PC off
+  fully first.
+- `OPT_*_DEFECTIVE=0` is not a health proof. Verify the SM count and run
+  a full-load check after the unlock.
+
+### Turing whole-GPC unlock (rc7, issue #415)
+
+`gpc_unlock` revives whole-row-disabled GPCs on Turing (two-pass PCIe
+FLR; factory `[DEF]` TPCs stay off). Cards without PCIe FLR (DEVCAP
+bit28=1) fail closed in the loader. GA10x and Ada refuse it.
+
+- Builder offer: a Turing TPC map with whole-row-disabled GPCs offers
+  the standard pairing (`gpc_unlock = all-off` + `tpc_unlock = all-off`).
+- Scripted: `-GpcUnlock all-off` (or `GPC0,GPC2`). The TPC layer must
+  cover the revived GPCs, or the loader rolls back (`GpcWithoutTpc`).
+- Evidence: TU104 RTX 2060, 30 -> 44 SM, 5 -> 6 GPC. Other dies are
+  per-card candidates; read `STATUS_OPT_GPC`, `DEVCAP bit28`, and the
+  TPC matrix first. All state is volatile: use S4 or a cold boot (S3
+  desynchronizes the topology).
 
 ## Pinned versions
 
 | Component | Pinned version |
 |-----------|----------------|
-| Loader (nv-uefi-unlocker) | v2.3.0-rc7 |
+| Loader (nv-uefi-unlocker) | v2.3.0-rc8 |
 | pe-sbat (.sbat patch tool) | 0.1.0 |
 | make-secureboot-cert.ps1 | commit 3a2144d |
 | shim-signed + MokManager (Ubuntu deb) | 1.59+15.8-0ubuntu2 |
-| ssdiag (TPC map snapshot) | 0.9.14 |
-| enable-turing-unlock.ps1 (Turing GSP switch) | v2.3.0-rc7 |
+| ssdiag (TPC map snapshot; Ada race; Pascal unlock) | 0.9.16 |
+| enable-turing-unlock.ps1 (Turing GSP switch) | v2.3.0-rc8 |
 | Payload variants (optional) | v2.3.0-rc-ampere-diag |
 
-The tools carry hardcoded sha256 hashes; the loader zip is checked
-against the release SHA256SUMS.txt.
-
-## Downloads + cache
-
-The builder fetches everything from the pinned repo
-(physicsdolphin/nv-uefi-unlocker v2.3.0-rc7), plus pinned pe-sbat 0.1.0,
-commit-pinned cert maker, Ubuntu shim deb,
-and ssdiag 0.9.14. It sha256-verifies every download on every run. Files
-cache in `%TEMP%\nvuu-builder\` (safe to keep or delete). Only
-v2.3.0-rc7 is fully regression-tested; older tags predate the Route B
-toolchain (the builder warns).
-
-## Updating
-
-- Builder: it is one file. Replace `build-stick.ps1` and re-run. `-Check`
-  reports LOADER versions, not the builder's.
-- Tools: delete `%TEMP%\nvuu-builder` to force a re-download.
-- New loader: prefer `-Tag`/`-Channel` over editing pins by hand.
-- Known in-run patch: one line of the extracted `make-usbroot.ps1`. On
-  some systems, PS 5.1 rejects bare drive roots in New-Item. The builder
-  applies the patch after the sha256 gate and re-applies it every run.
-  It is harmless elsewhere.
-
-## One more thing
-
-![Unlock your silicon](unlock-your-silicon.png)
-
-That is the goal: a full-die unlock, read back and verified. The image
-file `unlock-your-silicon.png` sits next to this README.
+The tools carry hardcoded sha256 hashes. The builder checks the loader
+zip against the release SHA256SUMS.txt. Downloads cache in
+`%TEMP%\nvuu-builder` (delete to force a re-download). Only v2.3.0-rc8
+has full regression testing; older tags warn. To update the loader, use
+`-Tag`/`-Channel`. To update the builder, replace `build-stick.ps1`.
