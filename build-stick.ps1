@@ -25,8 +25,9 @@
 #   branch 2027-01-02), states that no stick is needed, and offers the
 #   logon startup script (like the Ada logon race). Evidence-allowlist
 #   device ids only (GP102 1b06 / GP104 1b81 / GP106 1c02). The pinned
-#   ssdiag 0.9.16 release asset does not carry the flag yet - see the
-#   README "Pascal TPC route" section.
+#   ssdiag 0.9.16 asset predates the flag; the builder then offers to
+#   pull the source from main and build it locally (needs cargo) - see
+#   the README "Pascal TPC route" section.
 # Volta / Maxwell 2: theoretical only upstream (read-only scans; no
 #   unlock transactions).
 # Not supported upstream: Maxwell 1 / Kepler and earlier, GA100 (A100),
@@ -49,7 +50,9 @@
 #
 # Optional: -TpcUnlock all-off | GPC0.TPC0 | GPC1.TPC4,GPC2.TPC0 ...
 #   Omit it and the builder asks after the 6.6 snapshot: it lists the
-#   map's OFF/REC cells and writes \tx.ini from your pick. It writes
+#   map's OFF/REC cells and writes \tx.ini from your pick. DEFECTIVE
+#   cells are listed separately as a gated test-only option (off by
+#   default; force-enabling them gives Code 43). It writes
 #   \tx.ini to arm the TPC fuse-shadow unlock.
 #   tu10x: all-off is fine. tu11x (GTX 16): standard picks (all-off
 #   optional, card-dependent). ga102: explicit positions only (all-off
@@ -166,7 +169,8 @@
 #   2/6          - extract release zip + shim deb (+ PS 5.1 maker patch)
 #   3/6          - make-usbroot (upstream maker) -> loader + assets on stick
 #                  (+ Turing GSP firmware mode EnableGpuFirmware=1 applied
-#                  on this pc, best effort; + GSP helper staged on the stick)
+#                  on this pc - hidden elevated copy via UAC when needed;
+#                  + GSP helper staged on the stick)
 #   3.5/6        - payload variant (flag or ask; AFTER the maker so it wins)
 #   4/6          - tx.ini TPC/GPC arming (flag path; the TPC pick ask
 #                  happens later, after the 6.6 map) + the rc8 feature
@@ -208,6 +212,7 @@ param(
   [switch]$AdaOvr,
   [switch]$AdaOvrStartup,
   [switch]$PascalStartup,
+  [switch]$TuringGsp,
   [switch]$AutoRun,
   # Target stick root. Default ('') = auto-resolved before step 0: the
   # stick this script sits on if that is a FAT32 USB stick, else the
@@ -525,6 +530,33 @@ function Get-TpcCandidates($mapLines) {
   return $cands
 }
 
+# DEFECTIVE cells (factory-test failures), listed SEPARATELY from the
+# OFF/REC candidates on purpose. Forcing them is a gated test-only
+# option: the EFI side verifies clean but Windows rejects the card
+# (Code 43). Same row filtering as
+# Get-TpcCandidates (GPC-disabled rows skipped; ?? cells are unknown,
+# not known-defective, and stay out of both lists).
+function Get-DefCells($mapLines) {
+  $cells = @()
+  $cols = 0
+  foreach ($ln in $mapLines) {
+    $t = ConvertFrom-Ansi $ln
+    if ($t -match '^\s*TPC0\s+TPC1') { $cols = ([regex]::Matches($t, 'TPC\d+')).Count; break }
+  }
+  foreach ($ln in $mapLines) {
+    $t = ConvertFrom-Ansi $ln
+    if ($t -notmatch '^\s*GPC\d') { continue }
+    if ($t -match 'GPC disabled') { continue }
+    $gpc = [regex]::Match($t, '^\s*(GPC\d)').Groups[1].Value
+    $m = [regex]::Matches($t, '\[(OFF| ON|REC|DEF|\?\? ?)\]')
+    $limit = if ($cols -gt 0 -and $m.Count -gt $cols) { $cols } else { $m.Count }
+    for ($c = 0; $c -lt $limit; $c++) {
+      if ($m[$c].Groups[1].Value.Trim() -eq 'DEF') { $cells += "$gpc.TPC$c" }
+    }
+  }
+  return $cells
+}
+
 function Get-DisabledGpcs($mapLines) {
   # Whole-row-disabled GPCs: ssdiag marks them "GPC disabled" (0 TPC /
   # 0 SM). These are the rc7 gpc_unlock candidates - Turing-only, revived
@@ -643,7 +675,38 @@ function Invoke-TpcUnlockAsk($mapLines) {
     }
   }
   $cands = @(Get-TpcCandidates $mapLines)
+  # Gated DEFECTIVE option, kept SEPARATE from the OFF/REC list on
+  # purpose: force-enabling factory-DEFECTIVE TPCs gives Code 43 in
+  # Windows even though the EFI side verifies clean. Off by default;
+  # y arms them for testing only.
+  $defCells = @(Get-DefCells $mapLines)
+  $defSpecs = @()
+  if ($defCells.Count -gt 0) {
+    ''
+    "DEFECTIVE cell(s) on this map (factory-test failures): $($defCells -join ', ')"
+    'Test only: force-enabling DEFECTIVE TPCs makes the Windows driver'
+    'reject the card (Code 43). The EFI side'
+    'verifies clean, but the OS will not initialize it. Recovery: pull'
+    'the stick and cold power cycle (volatile; the card returns to'
+    'stock).'
+    'Include them (test only)? [y/N]'
+    try { $ansD = Read-Host '' } catch { $ansD = $null }
+    if ($ansD -and $ansD.Trim().ToLower() -match '^y') { $defSpecs = $defCells }
+    else { 'DEFECTIVE cells left alone (safe default).' }
+  }
+  # DEF-only arm path (main pick skipped/empty/invalid): shared by the
+  # three skip branches below. Returns $true when something was armed.
+  $armDefOnly = {
+    if ($defSpecs.Count -gt 0) {
+      $specD = $defSpecs -join ','
+      Write-TxIni @("tpc_unlock = $specD")
+      "tx.ini armed    : tpc_unlock = $specD (family: $fam) - TEST ONLY: DEFECTIVE cells included - expect Code 43; recovery: cold power cycle"
+      return $true
+    }
+    return $false
+  }
   if ($cands.Count -eq 0) {
+    if (& $armDefOnly) { return }
     'No OFF/REC unlock candidates on this map - tx.ini left unwritten.'
     return
   }
@@ -661,10 +724,12 @@ function Invoke-TpcUnlockAsk($mapLines) {
 
   try { $ans = Read-Host $prompt } catch { $ans = $null }
   if (-not $ans -or -not $ans.Trim()) {
+    if (& $armDefOnly) { return }
     'Skipped - tx.ini left unwritten (stick stays on the safe default).'
     return
   }
   if ($ans.Trim() -eq '0') {
+    if (& $armDefOnly) { return }
     'Skipped TPC unlock - tx.ini left unwritten (base unlock only).'
 
     return
@@ -685,12 +750,17 @@ function Invoke-TpcUnlockAsk($mapLines) {
   $seen = @{}; $uniq = @()
   foreach ($s in $sel) { if (-not $seen[$s.Spec]) { $seen[$s.Spec] = $true; $uniq += $s } }
   if ($uniq.Count -eq 0) {
+    if (& $armDefOnly) { return }
     Write-Host 'No valid numbers given - tx.ini left unwritten.' -ForegroundColor Yellow
     return
   }
-  $spec = ($uniq | ForEach-Object { $_.Spec }) -join ','
+  $spec = ((@($uniq | ForEach-Object { $_.Spec }) + $defSpecs) | Select-Object -Unique) -join ','
   Write-TxIni @("tpc_unlock = $spec")
   "tx.ini armed    : tpc_unlock = $spec (family: $fam)"
+  if ($defSpecs.Count -gt 0) {
+    'NOTE: DEFECTIVE cells included in the pick - expect Code 43 in'
+    'Windows; recovery: pull the stick and cold power cycle.'
+  }
   'Takes effect on the next stick boot (loader transaction); power cycle'
   'reverts the shadows. Re-run -TpcMapOnly any time to re-check the map.'
 }
@@ -832,6 +902,252 @@ $SsdiagPin = @{
   Name = 'ssdiag-x86_64-windows-0.9.16.exe'
   Url = "https://github.com/$Repo/releases/download/$PinnedTag/ssdiag-x86_64-windows-0.9.16.exe"
   Sha = 'C1F7446339DF1240CF57C5010715FFFB1608B65BE4996B5D1B447A79D5C2CB0E'
+}
+
+# ssdiag --pascal-unlock: the pinned 0.9.16 asset predates the flag; the
+# flag lives on upstream main only and no published prebuilt carries it.
+# Test-SsdiagFlag checks a binary; Get-MainSsdiag pulls the ssdiag crate
+# from upstream main and builds it locally (needs cargo), cached under
+# dl\main (repo mirror). A local build carries no checksum: warn on use.
+function Test-SsdiagFlag($exe) {
+  if (-not $exe -or -not (Test-Path $exe)) { return $false }
+  try {
+    return ((& $exe --help 2>&1 | Out-String) -match 'pascal-unlock')
+  } catch { return $false }
+}
+
+function Get-UpstreamDir($RepoDir, $Dst) {
+  # Mirrors one upstream main directory into a local cache dir.
+  $files = $null
+  try {
+    $files = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/contents/$RepoDir`?ref=main" -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+  } catch {
+    $script:SsdiagMainErr = "could not list upstream $RepoDir : $($_.Exception.Message)"
+    return $false
+  }
+  if (@($files).Count -eq 1 -and $files.type -eq 'file') {
+    $script:SsdiagMainErr = "upstream path $RepoDir is a file, not a directory"
+    return $false
+  }
+  New-Item -ItemType Directory -Path $Dst -Force | Out-Null
+  foreach ($f in @($files)) {
+    if ($f.name -eq '.gitignore') { continue }
+    if ($f.type -eq 'dir') {
+      if (-not (Get-UpstreamDir "$RepoDir/$($f.name)" (Join-Path $Dst $f.name))) { return $false }
+      continue
+    }
+    if ($f.type -ne 'file') { continue }
+    try {
+      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/$RepoDir/$($f.name)" -OutFile (Join-Path $Dst $f.name) -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+    } catch {
+      $script:SsdiagMainErr = "download failed ($RepoDir/$($f.name)): $($_.Exception.Message)"
+      return $false
+    }
+  }
+  return $true
+}
+
+function Get-UpstreamFile($RepoFile, $Dst) {
+  if (Test-Path $Dst) { return $true }
+  New-Item -ItemType Directory -Path (Split-Path $Dst -Parent) -Force | Out-Null
+  try {
+    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/$RepoFile" -OutFile $Dst -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+    return $true
+  } catch {
+    $script:SsdiagMainErr = "download failed ($RepoFile): $($_.Exception.Message)"
+    return $false
+  }
+}
+
+function Get-MainSsdiag {
+  # Returns a locally built ssdiag exe carrying --pascal-unlock, or $null;
+  # $script:SsdiagMainErr carries the reason. The crate is pulled under
+  # dl\main mirroring the repo layout, so relative path dependencies
+  # (reswin) resolve; those are pulled too, recursively. #[path] mod
+  # includes that reach outside the crate (falcgen/src/bip3.rs) are
+  # pulled file by file.
+  $script:SsdiagMainErr = $null
+  $root = Join-Path $Work 'dl\main'
+  $dir = Join-Path $root 'tools\ssdiag'
+  $rel = Join-Path $dir 'target\release'
+  foreach ($c in @(Get-ChildItem (Join-Path $rel '*.exe') -ErrorAction SilentlyContinue)) {
+    if (Test-SsdiagFlag $c.FullName) { return $c.FullName }
+  }
+  $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+  if (-not $cargo) {
+    $script:SsdiagMainErr = 'cargo not found (install Rust from rustup.rs, or pass -Ssdiag PATH)'
+    return $null
+  }
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  if (-not (Get-UpstreamDir 'tools/ssdiag' $dir)) { return $null }
+  # path dependencies, recursively
+  $todo = @(@{ Repo = 'tools/ssdiag'; Local = $dir })
+  while ($todo.Count) {
+    $cur = $todo[0]; $todo = @($todo | Select-Object -Skip 1)
+    $man = Join-Path $cur.Local 'Cargo.toml'
+    if (-not (Test-Path $man)) { continue }
+    foreach ($m in [regex]::Matches((Get-Content $man -Raw), 'path\s*=\s*"([^"]+)"')) {
+      $depPath = $m.Groups[1].Value
+      # skip crate-internal file paths (e.g. [[bin]] path = "main.rs");
+      # real crate deps point outside the manifest dir
+      if ($depPath -notmatch '/' -and $depPath -notmatch '^\.\.') { continue }
+      $parts = @($cur.Repo -split '/')
+      foreach ($seg in ($depPath -split '/')) {
+        if ($seg -eq '..') { if ($parts.Count) { $parts = @($parts | Select-Object -SkipLast 1) } }
+        elseif ($seg -ne '.' -and $seg -ne '') { $parts += $seg }
+      }
+      $depRepo = $parts -join '/'
+      $depLocal = Join-Path $root ($parts -join '\')
+      if (-not (Test-Path (Join-Path $depLocal 'Cargo.toml'))) {
+        if (-not (Get-UpstreamDir $depRepo $depLocal)) { return $null }
+      }
+      $todo += @{ Repo = $depRepo; Local = $depLocal }
+    }
+  }
+  # #[path = ...] mod includes that reach outside the crate
+  $scan = @(@{ Repo = 'tools/ssdiag'; Local = $dir })
+  $scanned = @{}
+  while ($scan.Count) {
+    $cur = $scan[0]; $scan = @($scan | Select-Object -Skip 1)
+    if ($scanned[$cur.Repo]) { continue }
+    $scanned[$cur.Repo] = $true
+    foreach ($rs in @(Get-ChildItem (Join-Path $cur.Local '*.rs') -ErrorAction SilentlyContinue)) {
+      foreach ($m in [regex]::Matches((Get-Content $rs.FullName -Raw), '#\[\s*path\s*=\s*"([^"]+)"\s*\]')) {
+        $inc = $m.Groups[1].Value -replace '\\', '/'
+        $parts = @($cur.Repo -split '/')
+        foreach ($seg in ($inc -split '/')) {
+          if ($seg -eq '..') { if ($parts.Count) { $parts = @($parts | Select-Object -SkipLast 1) } }
+          elseif ($seg -ne '.' -and $seg -ne '') { $parts += $seg }
+        }
+        $incRepo = $parts -join '/'
+        $incLocal = Join-Path $root ($parts -join '\')
+        if (-not (Test-Path $incLocal)) {
+          if (-not (Get-UpstreamFile $incRepo $incLocal)) { return $null }
+        }
+        $dirParts = @($parts | Select-Object -SkipLast 1)
+        $incDirRepo = $dirParts -join '/'
+        $incDirLocal = Join-Path $root ($dirParts -join '\')
+        if (-not $scanned[$incDirRepo]) {
+          $scan += @{ Repo = $incDirRepo; Local = $incDirLocal }
+        }
+      }
+    }
+  }
+  # workspace root manifest: reswin inherits edition/license from it.
+  # members/default-members are trimmed to what the mirror carries.
+  $rootMan = Join-Path $root 'Cargo.toml'
+  if (-not (Test-Path $rootMan)) {
+    try {
+      Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$Repo/main/Cargo.toml" -OutFile $rootMan -UseBasicParsing -Headers @{'User-Agent'='nv-uefi-unlocker-builder'}
+    } catch {
+      $script:SsdiagMainErr = "could not fetch the workspace root manifest: $($_.Exception.Message)"
+      return $null
+    }
+    $mTxt = Get-Content $rootMan -Raw
+    $mTxt = [regex]::Replace($mTxt, '(?m)^(members|default-members)\s*=\s*\[([^\]]*)\]', {
+      param($mm)
+      $keep = @()
+      foreach ($q in [regex]::Matches($mm.Groups[2].Value, '"([^"]+)"')) {
+        if (Test-Path (Join-Path $root ($q.Groups[1].Value -replace '/', '\'))) { $keep += ('"' + $q.Groups[1].Value + '"') }
+      }
+      $mm.Groups[1].Value + ' = [' + ($keep -join ', ') + ']'
+    })
+    Set-Content -Path $rootMan -Value $mTxt -NoNewline
+  }
+  Write-Host 'pulling the ssdiag source from upstream main and building it here -'
+  Write-Host 'a few minutes the first time; cached afterwards.'
+  $log = (& cargo build --release --manifest-path (Join-Path $dir 'Cargo.toml') --locked 2>&1 | Out-String)
+  if ($LASTEXITCODE -ne 0) {
+    $script:SsdiagMainErr = "cargo build failed:`n$log"
+    if ($log -match 'link\.exe|linker .*not found|can not find link') {
+      $script:SsdiagMainErr += "`nthe MSVC toolchain needs the Visual Studio C++ Build"
+      $script:SsdiagMainErr += ' Tools (link.exe). Install with:'
+      $script:SsdiagMainErr += '  winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools"'
+    }
+    return $null
+  }
+  foreach ($c in @(Get-ChildItem (Join-Path $rel '*.exe') -ErrorAction SilentlyContinue)) {
+    if (Test-SsdiagFlag $c.FullName) { return $c.FullName }
+  }
+  $script:SsdiagMainErr = 'the built binary does not report --pascal-unlock (upstream source moved?)'
+  return $null
+}
+
+function Install-RustToolchain {
+  # Installs rustup (winget, Rustlang.Rustup: rustup-init -y -q, stable
+  # toolchain, user profile). The caller gated on a y/N and checked for
+  # winget. Returns $true when cargo is available afterwards; refreshes
+  # the session PATH. The MSVC linker is not pre-installed: current
+  # stable rustc links without link.exe. If a build ever fails at the
+  # link step, Resolve-PascalSsdiag offers the Build Tools reactively.
+  Write-Host 'installing rustup with winget - a few minutes...'
+  & winget install --id Rustlang.Rustup -e --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Null
+  $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+  if (@($env:PATH -split ';') -notcontains $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
+  if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host 'winget finished but cargo is still not on PATH - open a new terminal'
+    Write-Host 'and run the builder again, or pass -Ssdiag PATH.'
+    return $false
+  }
+  Write-Host 'cargo is available now.'
+  return $true
+}
+
+# Resolve the ssdiag to use for a Pascal unlock. If the binary lacks
+# --pascal-unlock, offer to pull+build main; returns the exe to use or
+# $null when declined or the pull failed (reason already shown).
+function Resolve-PascalSsdiag($ss) {
+  $script:SsdiagUnpinned = $false
+  if (Test-SsdiagFlag $ss) { return $ss }
+  Write-Host 'the ssdiag in use does not carry --pascal-unlock:'
+  Write-Host "  $ss"
+  Write-Host 'the flag is on upstream main only; no published prebuilt carries it.'
+  if ([Console]::IsInputRedirected) {
+    Write-Host 'non-interactive run: pass -Ssdiag PATH to a binary with --pascal-unlock.'
+    return $null
+  }
+  if (Get-Command cargo -ErrorAction SilentlyContinue) {
+    $ans = Read-Host 'pull the source from upstream main and build it here? y/N'
+    if (-not ($ans -and $ans.Trim() -match '^(?i)y')) {
+      Write-Host 'skipped; nothing was changed. Pass -Ssdiag PATH to retry with your own binary.'
+      return $null
+    }
+  } else {
+    # one yes covers the toolchain install and the pull+build
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+      Write-Host 'the pull-and-build needs the Rust toolchain (cargo); neither it nor'
+      Write-Host 'winget is here. Install Rust from rustup.rs, or pass -Ssdiag PATH'
+      Write-Host 'to a binary that carries --pascal-unlock.'
+      return $null
+    }
+    $ans = Read-Host 'rust is not installed. Install it with winget (Rustlang.Rustup), then pull the source from main and build here? y/N'
+    if (-not ($ans -and $ans.Trim() -match '^(?i)y')) {
+      Write-Host 'skipped; nothing was changed. Pass -Ssdiag PATH to retry with your own binary.'
+      return $null
+    }
+    if (-not (Install-RustToolchain)) { return $null }
+  }
+  $built = Get-MainSsdiag
+  # reactive linker fix: current stable rustc links without link.exe, but
+  # an older toolchain may fail at the link step; offer Build Tools then
+  if (-not $built -and $script:SsdiagMainErr -match 'link\.exe|linker .*not found|can not find link') {
+    Write-Host 'the build failed at the link step: this toolchain needs the MSVC'
+    Write-Host 'linker (link.exe), which is missing.'
+    $ans2 = Read-Host 'install the VS 2022 C++ Build Tools with winget? y/N'
+    if ($ans2 -and $ans2.Trim() -match '^(?i)y') {
+      Write-Host 'installing the Build Tools - multi-gigabyte, a few minutes or more...'
+      & winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --silent --accept-package-agreements --accept-source-agreements --override '--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools' | Out-Null
+      $built = Get-MainSsdiag
+    }
+  }
+  if (-not $built) {
+    Write-Host "pull/build failed: $script:SsdiagMainErr"
+    return $null
+  }
+  Write-Host 'using a local build from upstream main source (unpinned, no checksum):'
+  Write-Host "  $built"
+  $script:SsdiagUnpinned = $true
+  return $built
 }
 
 # enable-turing-unlock.ps1 (upstream tools/windows): sets the Windows GSP
@@ -1238,6 +1554,10 @@ if ($PascalStartup) {
     $ssFromPinP = $true
   }
   if (-not $ssP) { Fail 'no ssdiag available (pinned download failed; pass -Ssdiag PATH to override)' }
+  $ssP0 = $ssP
+  $ssP = Resolve-PascalSsdiag $ssP
+  if (-not $ssP) { return }
+  if ($ssP -ne $ssP0) { $ssFromPinP = $false }
   if (-not (Test-Admin)) {
     'not elevated - relaunching in an elevated window; accept the UAC prompt and'
     'watch that window for the install result...'
@@ -1273,9 +1593,10 @@ if ($PascalStartup) {
   try { & $ssP --pascal-unlock 2>&1 | ForEach-Object { Write-Host "$_" } }
   catch { Write-Host "ssdiag error: $($_.Exception.Message)" -ForegroundColor Yellow }
   "ssdiag exit code: $LASTEXITCODE"
-  'note: the pinned ssdiag 0.9.16 release asset does not carry --pascal-unlock'
-  'yet (upstream main only). If the run above reports an unknown option, pass'
-  '-Ssdiag PATH to a main-branch build (the task then uses that exe).'
+  if ($script:SsdiagUnpinned) {
+    'note: this ssdiag is a local build from upstream main source'
+    '      (unpinned, no checksum).'
+  }
   ''
   'To remove (all three pieces):'
   '  1. schtasks /Delete /TN "NV-Unlock PascalOvr" /F'
@@ -1306,6 +1627,8 @@ if (-not ($TpcMapOnly -or $AdaOvr -or $AdaOvrStartup -or $PascalStartup -or $Che
     'from upstream main carries --pascal-unlock) and run again.'
     return
   }
+  $ssR = Resolve-PascalSsdiag $ssR
+  if (-not $ssR) { return }
   if (-not (Test-Admin)) {
     'note: ssdiag needs admin. If the unlock below fails with an access'
     'error, re-run this builder from an elevated PowerShell.'
@@ -1319,10 +1642,6 @@ if (-not ($TpcMapOnly -or $AdaOvr -or $AdaOvrStartup -or $PascalStartup -or $Che
     'restores stock.'
   } else {
     'the unlock did not apply. Read the ssdiag output above. Known causes:'
-    '  - the pinned ssdiag 0.9.16 release asset does not carry'
-    '    --pascal-unlock yet (the feature is on upstream main only; no'
-    '    released checksummed asset carries it). Pass -Ssdiag PATH to a'
-    '    main-branch build.'
     '  - the device id is outside the upstream allowlist (GP102 1b06,'
     '    GP104 1b81, GP106 1c02).'
     '  - a previous attempt in the same session: power the PC off fully'
@@ -1337,13 +1656,40 @@ if (-not ($TpcMapOnly -or $AdaOvr -or $AdaOvrStartup -or $PascalStartup -or $Che
       if ($Family.ToLower() -ne 'localhost') { $famArgP = $Family }
       'installing - relaunching elevated (one UAC)...'
       $saP = @('-PascalStartup', '-Family', $famArgP)
-      if ($Ssdiag) { $saP += @('-Ssdiag', "`"$Ssdiag`"") }
+      if ($ssR) { $saP += @('-Ssdiag', "`"$ssR`"") }
       Start-Process powershell -Verb RunAs -ArgumentList (New-SelfArgs $saP)
       'watch the elevated window for the install result.'
     }
   }
   'the state is volatile: replay after every cold boot (or install the'
   'startup script above). See README "Pascal TPC route".'
+  return
+}
+
+# ---- -TuringGsp: apply the Turing GSP firmware switch, then exit --------------
+# The Code 43 fix (EnableGpuFirmware=1) needs admin. The main build
+# launches this as a hidden elevated copy (one UAC, same pattern as the
+# 6.6 TPC map snapshot): it applies the switch, writes its result to
+# \gsp-result.txt for the waiting parent, and exits by itself. Can also
+# be run directly: build-stick.ps1 -TuringGsp.
+if ($TuringGsp) {
+  $gsp = Set-TuringGspMode
+  $resLines = @()
+  if ($null -eq $gsp) {
+    $resLines += 'ERROR: could not apply EnableGpuFirmware=1 (registry write failed - run from an elevated prompt)'
+  } elseif ($gsp.Seen -eq 0) {
+    $resLines += 'no Turing adapter under the display class - nothing to apply'
+  } elseif ($gsp.Changed -gt 0) {
+    $resLines += "EnableGpuFirmware=1 set for $($gsp.Changed) Turing adapter(s) - RESTART to apply"
+  } else {
+    $resLines += 'EnableGpuFirmware=1 already set - no change'
+  }
+  try {
+    # The child short-circuits before step 0, so $Work may not exist yet.
+    New-Item -ItemType Directory -Force -Path $Work -ErrorAction SilentlyContinue | Out-Null
+    [System.IO.File]::WriteAllLines((Join-Path $Work 'gsp-result.txt'), $resLines)
+  } catch { }
+  $resLines | ForEach-Object { Write-Host $_ }
   return
 }
 
@@ -1645,26 +1991,59 @@ if (-not (Test-Path $loader)) { Fail "maker did not produce $loader" }
 $turingHelper = Get-PinnedBestEffort $TuringHelperPin (Join-Path $Work 'dl') 'Turing helper not staged'
 if ($turingHelper) {
   Copy-Item $turingHelper (Join-Path $Root 'enable-turing-unlock.ps1') -Force
-  "staged         : enable-turing-unlock.ps1 (Turing targets: run it elevated, then RESTART)"
+  "staged         : enable-turing-unlock.ps1 (other Turing machines: run it elevated, then RESTART)"
 }
 # Turing GSP firmware mode (Code 43 fix): the Windows Turing driver only
 # accepts the pre-OS unlock in GSP firmware mode (EnableGpuFirmware=1), or
 # the unlocked card TDR-loops and shows Code 43. The build runs on the
-# target pc, so apply the switch here (best effort; needs admin). The
-# stick also carries enable-turing-unlock.ps1 for other machines; its
-# -Remove reverts the setting.
+# target pc, so apply the switch here. The registry write needs admin:
+# already elevated -> apply right here; not elevated -> launch a hidden
+# elevated copy with -TuringGsp (one UAC, same pattern as the 6.6 TPC map
+# snapshot), wait for its result file and print it here. The stick also
+# carries enable-turing-unlock.ps1 for other machines; its -Remove
+# reverts the setting.
 $famGsp = Get-ResolvedFamily
 if ($famGsp -like 'tu*') {
-  $gsp = Set-TuringGspMode
-  if ($null -eq $gsp) {
-    Write-Host 'WARNING: could not apply EnableGpuFirmware=1 (needs admin) - run the' -ForegroundColor Yellow
-    Write-Host '         stick''s enable-turing-unlock.ps1 elevated, then RESTART.' -ForegroundColor Yellow
-  } elseif ($gsp.Seen -eq 0) {
-    'gsp mode       : no Turing adapter under the display class - nothing to apply'
-  } elseif ($gsp.Changed -gt 0) {
-    "gsp mode       : EnableGpuFirmware=1 set for $($gsp.Changed) Turing adapter(s) - RESTART to apply"
+  if (Test-Admin) {
+    $gsp = Set-TuringGspMode
+    if ($null -eq $gsp) {
+      Write-Host 'WARNING: could not apply EnableGpuFirmware=1 (registry write failed) - run the' -ForegroundColor Yellow
+      Write-Host '         stick''s enable-turing-unlock.ps1 elevated, then RESTART.' -ForegroundColor Yellow
+    } elseif ($gsp.Seen -eq 0) {
+      'gsp mode       : no Turing adapter under the display class - nothing to apply'
+    } elseif ($gsp.Changed -gt 0) {
+      "gsp mode       : EnableGpuFirmware=1 set for $($gsp.Changed) Turing adapter(s) - RESTART to apply"
+    } else {
+      'gsp mode       : EnableGpuFirmware=1 already set - no change'
+    }
+  } elseif (-not $PSCommandPath) {
+    Write-Host 'WARNING: cannot relaunch elevated (script path unknown) - run from an elevated prompt: powershell -File build-stick.ps1 -TuringGsp (or the stick''s enable-turing-unlock.ps1), then RESTART.' -ForegroundColor Yellow
   } else {
-    'gsp mode       : EnableGpuFirmware=1 already set - no change'
+    try {
+      # Hidden elevated child (no lingering window), result via a FRESH
+      # write of \gsp-result.txt in the work dir (a stale file from an
+      # earlier run must not satisfy the wait). A trailing backslash
+      # before a closing quote would escape it, so double it.
+      $workQ = $Work
+      if ($workQ.EndsWith('\')) { $workQ += '\' }
+      $gspFile = Join-Path $Work 'gsp-result.txt'
+      $t0 = Get-Date
+      $gspArgs = New-SelfArgs @('-TuringGsp', '-Work', "`"$workQ`"")
+      Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $gspArgs
+      'gsp mode       : elevated apply launched (accept the UAC prompt) - waiting...'
+      $res = $null
+      for ($w = 0; $w -lt 60; $w++) {
+        Start-Sleep -Seconds 1
+        if ((Test-Path $gspFile) -and ((Get-Item $gspFile).LastWriteTime -ge $t0)) { $res = $gspFile; break }
+      }
+      if ($res) {
+        foreach ($gl in @(Get-Content $res)) { "gsp mode       : $gl" }
+      } else {
+        Write-Host 'WARNING: no result from the elevated GSP apply within 60s - run from an elevated prompt: powershell -File build-stick.ps1 -TuringGsp, then RESTART.' -ForegroundColor Yellow
+      }
+    } catch {
+      Write-Host 'WARNING: elevation was declined - run the stick''s enable-turing-unlock.ps1 elevated, then RESTART (or: powershell -File build-stick.ps1 -TuringGsp from an elevated prompt).' -ForegroundColor Yellow
+    }
   }
 }
 
@@ -1696,7 +2075,8 @@ $famChk = Get-ResolvedFamily
 if ($famChk -and $famChk -ne 'localhost' -and $famChk -notmatch '^(tu|ga|ad)') {
   Write-Host "WARNING: resolved family '$famChk' has no loader payload - the stick unlock does not apply to this GPU." -ForegroundColor Yellow
   Write-Host '         Pascal TPC unlock is an in-OS route (upstream ssdiag --pascal-unlock, main branch;' -ForegroundColor Yellow
-  Write-Host '         the pinned ssdiag 0.9.16 asset does not carry it yet). See README "Pascal TPC route".' -ForegroundColor Yellow
+  Write-Host '         the pinned ssdiag 0.9.16 asset predates it; the builder then offers to pull' -ForegroundColor Yellow
+  Write-Host '         and build it from main). See README "Pascal TPC route".' -ForegroundColor Yellow
 }
 # -TxKey (rc8 passthrough): resolve and validate before anything is
 # written, so a bad key fails before the first tx.ini write. The lines
@@ -1752,6 +2132,8 @@ if (-not $TpcUnlock) {
   if (-not $gpcSpec) {
     'TPC unlock: off for now. After the TPC map snapshot (6.6), the builder'
     'offers an interactive pick from the map''s OFF/REC cells in console runs.'
+    'DEFECTIVE cells appear as a separate gated test-only option (off by'
+    'default; forcing them gives Code 43).'
     'The pick offers 0 = no TPC unlock (base unlock only) on every family.'
   } else {
     # -GpcUnlock without -TpcUnlock: write the standard rc7 pairing (the

@@ -15,21 +15,21 @@ Therefore, every die of a family works.
 
 | Capability | Pascal (gp10x) | Turing (tu10x, tu11x) | Ampere (ga10x) | Ada (ad10x) |
 |------------|----------------|------------------------|----------------|-------------|
-| GPC unlock | No | Yes (rc7+) | No | No |
-| TPC unlock | Yes (in-OS; no stick) | Yes (EFI; rc5+; tu11x rc6+) | No (fused off) | Yes (RECONF; in-OS; rc5+) |
-| rebar | No | Yes | Yes | Yes |
-| rebar_route | No | Yes (auto) | Yes (auto) | Yes (auto) |
-| rebar_realloc | No | Yes (auto) | Yes (auto) | Yes (auto) |
-| acpi_widen | No | Yes (auto) | Yes (auto) | Yes (auto) |
-| devid_swap | No | Yes (auto: CMP) | No | No |
-| ecc | No | No | Yes (aon42) | Yes (default payload) |
-| msix | No | Yes | Yes | Yes |
-| rebar_cap | No | No | Yes (aon42) | No |
-| sriov | No | No | Yes (aon42) | No |
+| GPC unlock | No | Yes (2.3.0-rc7+) | No | No |
+| TPC unlock | Yes (in-OS; no stick; a2a5e079dd) | Yes (EFI; 2.3.0-rc5+; tu11x 2.3.0-rc6+) | No (fused off) | Yes (RECONF; in-OS; 2.3.0-rc5+) |
+| rebar | No | Yes (2.1.12-rc8+) | Yes (2.1.12-rc8+) | Yes (2.1.12-rc8+) |
+| rebar_route | No | Yes (auto; 2.3.0-rc6+) | Yes (auto; 2.3.0-rc6+) | Yes (auto; 2.3.0-rc6+) |
+| rebar_realloc | No | Yes (auto; 2.3.0-rc1+) | Yes (auto; 2.3.0-rc1+) | Yes (auto; 2.3.0-rc1+) |
+| acpi_widen | No | Yes (auto; 2.3.0-rc7+) | Yes (auto; 2.3.0-rc7+) | Yes (auto; 2.3.0-rc7+) |
+| devid_swap | No | Yes (auto: CMP; 2.3.0-rc8+) | No | No |
+| ecc | No | No | Yes (aon42; 2.3.0-rc8+) | Yes (default payload; 2.3.0-rc8+) |
+| msix | No | Yes (2.3.0-rc8+) | Yes (2.3.0-rc8+) | Yes (2.3.0-rc8+) |
+| rebar_cap | No | No | Yes (aon42; 2.3.0-rc8+) | No |
+| sriov | No | No | Yes (aon42; 2.3.0-rc8+) | No |
 
-The rebar-to-sriov rows are the rc8 feature keys. All are optional and
+The rebar-to-sriov rows are the feature keys. All are optional and
 default OFF. The upstream tool does not ask about them; the builder asks
-on console runs; `-TxKey` covers scripted runs. See "rc8 feature keys"
+on console runs; `-TxKey` covers scripted runs. See "Feature keys"
 under Extra options.
 
 Pascal needs no stick. The builder detects a Pascal target, runs the
@@ -43,7 +43,7 @@ upstream `docs/compatibility.md`.
 
 Notes:
 
-- aon42 = the rc8 42-write all-AON golden payload. ecc, rebar_cap, and
+- aon42 = the 42-write all-AON golden payload. ecc, rebar_cap, and
   sriov need it on Ampere; without it the keys skip with zero writes.
   The builder stages it automatically when you arm those keys.
 - msix: GA102 verified (6 vectors). Turing and Ada await on-silicon
@@ -57,14 +57,18 @@ Notes:
 - rebar_route `auto` falls back per family with readback-verified
   restores: Turing (config, xve_pair, cya_cfg), Ampere (xve_pair,
   cya_cfg), Ada (xve_pair only).
+- acpi_widen `auto` refuses with zero writes when the firmware ACPI
+  tables already use the loader's private name WCHK (e.g. ASUS FX506LH).
+  Fail closed; ReBAR then skips cleanly.
 
 ## What it does
 
 - Builds the stick: EFI loader + family payload + `\tx.ini` + shim and
   MokManager (Route B hash enrollment). Secure Boot stays ON.
-- Reads the TPC map, then asks which cut TPCs to unlock. Enter 0 = base
-  unlock only. Ada offers the in-OS race instead.
-- Asks about the rc8 feature keys (rebar_route, rebar_realloc,
+- Reads the TPC map, then asks which cut TPCs to unlock. DEFECTIVE
+  cells are a separate gated option: test only, expect Code 43.
+  Enter 0 = base unlock only. Ada offers the in-OS race instead.
+- Asks about the feature keys (rebar_route, rebar_realloc,
   acpi_widen, msix, devid_swap, ecc, rebar_cap, sriov - per family).
   All default OFF.
 - Turing: applies the GSP firmware mode (the Code 43 fix) on this pc.
@@ -118,10 +122,12 @@ applies this switch automatically on the target PC during a Turing
 build - the same registry change the helper script makes. RESTART after
 the build to apply it. Hibernate/resume does not apply it.
 
-The builder also stages `enable-turing-unlock.ps1` on the stick (sha-
-pinned). Run it elevated on other machines, or with `-Remove` to revert
-the setting. If the builder cannot write the switch (no admin), it
-warns and points you to the staged script.
+The registry write needs admin. The builder already has admin: it
+applies the switch right there. Not elevated: it launches a hidden
+elevated copy (one UAC prompt, same as the TPC map snapshot) and prints
+the result. The builder also stages `enable-turing-unlock.ps1` on the
+stick (sha-pinned) for other Turing machines; `-Remove` reverts the
+setting.
 
 ## How to remove
 
@@ -148,15 +154,16 @@ warns and points you to the staged script.
 
 | Flag | What it does |
 |------|--------------|
-| -TpcUnlock SPEC | Skip the TPC question and arm SPEC. Turing: all-off is acceptable. ga102: explicit positions only. Ada: the builder refuses this flag and prints a warning. |
-| -GpcUnlock SPEC | Turing only (rc7). Revive whole-row-disabled GPCs: `all-off` or `GPC0,GPC2`. See "Turing whole-GPC unlock". |
+| -TpcUnlock SPEC | Skip the TPC question and arm SPEC. Turing: all-off is acceptable; all-off-def also arms [DEF] cells - test only: force-enabling DEFECTIVE TPCs gives Code 43. The interactive pick keeps DEFECTIVE cells separate: a gated y/N option, off by default, expect Code 43. ga102: explicit positions only. Ada: the builder refuses this flag and prints a warning. |
+| -GpcUnlock SPEC | Turing only. Revive whole-row-disabled GPCs: `all-off` or `GPC0,GPC2`. See "Turing whole-GPC unlock". |
 | -TxKey key=value | Extra `\tx.ini` keys, ";"-separated, e.g. `-TxKey 'rebar_route=auto;acpi_widen=auto'`. The keys are written even when TPC/GPC arming is skipped or refused. Console builds also ask about these keys; keys given here are skipped by that ask. The builder refuses `tpc_unlock`/`gpc_unlock` with this flag. |
 | -TpcMapOnly | Save the TPC map to `\tpc-map.txt` only. |
 | -AdaOvr | Run the Ada in-OS race one time now (handles devid and UAC). |
 | -AdaOvrStartup | Install the Ada logon startup script (no build). See "Ada route". |
 | -PascalStartup | Install the Pascal logon startup script (no build). See "Pascal route". |
+| -TuringGsp | Apply the Turing GSP switch (EnableGpuFirmware=1) and exit. The builder launches this elevated itself; run manually from an elevated prompt. |
 | -Family X | Set a family directly. Default: localhost (auto-detect). |
-| -Channel stable / prerelease, -Tag vX.Y.Z | Loader version. Default: the pinned v2.3.0-rc8 (fully verified). Other versions: sha256 verification against the release SHA256SUMS. |
+| -Channel stable / prerelease, -Tag vX.Y.Z | Loader version. Default: the pinned version (fully verified). Other versions: sha256 verification against the release SHA256SUMS. |
 | -Check | Show the pinned and the latest loader versions. Change nothing. |
 | -Root G:\ | Build to a different volume. Default: the stick that contains the script, else the single attached FAT32 USB stick. Must be a drive root (for example `E:\`). |
 | -Work DIR | Download and cache folder. Default: %TEMP%\nvuu-builder. |
@@ -176,17 +183,17 @@ and continues.
 
 | Family | Variant | What it is |
 |--------|---------|------------|
-| ga102 | `aon42` | rc8 42-write all-AON golden. Opens the gates the `ecc`, `rebar_cap`, and `sriov` keys need. Generated by the rc8 release's own asset tool, sha-verified (`136f4a1d...`). Unproven on silicon until readback. |
+| ga102 | `aon42` | 42-write all-AON golden. Opens the gates the `ecc`, `rebar_cap`, and `sriov` keys need. Generated by the release's own asset tool, sha-verified (`136f4a1d...`). Unproven on silicon until readback. |
 | ga102 | `six` | ampere-diag six-write. Opens FEAT/D0/D8/E0 and probes 0x821058. First attempt; same role as the default. |
 | ga102 | `doors59` | 59-write all-gates fallback. Use when `loader.log` shows `TPC-EDIT: CHECK FAILED preflight`. |
 | tu10x | `doors328` | 328-write aggressive all-gates. TU102/TU104/TU106 only. Never use with `\tx-wdata-probe.txt`. |
-| tu11x | - | None. The rc8 payload is the mainline four-gate golden. |
-| ad102 | - | None. The rc8 default Ada payload (six-write FEAT+XVE+RECONFIG golden) covers #369. |
+| tu11x | - | None. The release payload is the mainline four-gate golden. |
+| ad102 | - | None. The default Ada payload (six-write FEAT+XVE+RECONFIG golden) carries the Ada TPC route. |
 
-The Quadro override is ON by default for the 20/30/40 series (since
-rc6). Refuse it with `quadro = false` in `\tx.ini`, or `\tx-no-quadro.txt`.
+The Quadro override is ON by default for the 20/30/40 series. Refuse it
+with `quadro = false` in `\tx.ini`, or `\tx-no-quadro.txt`.
 
-### rc8 feature keys (builder prompt)
+### Feature keys (builder prompt)
 
 The upstream tool does not ask about these keys. The builder asks per
 key in step 4/6, for the detected family. Enter or N skips. All keys
@@ -215,7 +222,7 @@ default OFF.
 - The keys are volatile. They replay on every stick boot and vanish at
   power-off. Nothing touches the VBIOS.
 
-### Ada route (repo issue #369)
+### Ada route
 
 Ada refuses EFI-side tpc_unlock. TPC recovery runs in the OS:
 `ssdiag --ovr-race --sync-wpr --select <devid>`. The state is volatile;
@@ -229,7 +236,7 @@ replay after every cold boot. Verified: AD107 28e1, 20->24 SM.
   a Startup-folder status bat. Like the Pascal route, it creates a
   startup script that applies the TPC unlock at every logon.
 - Run once now: `build-stick.ps1 -AdaOvr`.
-- Payload: the pinned rc8 default Ada payload carries the recipe. No
+- Payload: the pinned default Ada payload carries the recipe. No
   payload swap needed. Linux equivalent: `diag-unlock.py --ovr-race`.
 
 ### Pascal route (no stick)
@@ -242,10 +249,13 @@ so the TPC unlock applies at every logon. Like the Ada route, it
 creates a startup script that applies the TPC unlock at boot.
 
 - The state is volatile: a cold boot or power-off restores stock.
-- The pinned ssdiag 0.9.16 release asset does not carry `--pascal-unlock`
-  yet (the feature is on upstream main only; no released checksummed
-  asset carries it). The builder reports this when the run fails. Pass
-  `-Ssdiag PATH` to a main-branch build.
+- The pinned ssdiag release asset does not carry `--pascal-unlock`
+  yet (the feature is on upstream main only; no published prebuilt
+  carries it). The builder then offers to pull the source from main and
+  build it here. With no Rust toolchain on the PC it offers to install
+  rustup via winget. If a build ever fails at the link step, it offers
+  to install the C++ Build Tools then. The build is cached afterwards
+  and carries no checksum. `-Ssdiag PATH` overrides with your own binary.
 - Measured: GTX 1080 Ti 28 -> 30 SM; GTX 1070 15 -> 20 SM; GTX 1060
   3GB 9 -> 10 SM.
 - Startup script: task "NV-Unlock PascalOvr" (SYSTEM, at logon), files
@@ -257,7 +267,7 @@ creates a startup script that applies the TPC unlock at boot.
 - `OPT_*_DEFECTIVE=0` is not a health proof. Verify the SM count and run
   a full-load check after the unlock.
 
-### Turing whole-GPC unlock (rc7, issue #415)
+### Turing whole-GPC unlock
 
 `gpc_unlock` revives whole-row-disabled GPCs on Turing (two-pass PCIe
 FLR; factory `[DEF]` TPCs stay off). Cards without PCIe FLR (DEVCAP
@@ -286,6 +296,7 @@ bit28=1) fail closed in the loader. GA10x and Ada refuse it.
 
 The tools carry hardcoded sha256 hashes. The builder checks the loader
 zip against the release SHA256SUMS.txt. Downloads cache in
-`%TEMP%\nvuu-builder` (delete to force a re-download). Only v2.3.0-rc8
-has full regression testing; older tags warn. To update the loader, use
-`-Tag`/`-Channel`. To update the builder, replace `build-stick.ps1`.
+`%TEMP%\nvuu-builder` (delete to force a re-download). Only the pinned
+release has full regression testing; older tags warn. To update the
+loader, use `-Tag`/`-Channel`. To update the builder, replace
+`build-stick.ps1`.
